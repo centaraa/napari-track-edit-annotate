@@ -32,6 +32,7 @@ from napari_track_edit.data_views.views.tree_view.tree_widget_utils import (
     extract_lineage_tree,
 )
 from napari_track_edit.import_export.menus.export_dialog import ExportDialog
+from napari_track_edit.proofreading.annotations import QC_FEATURES
 
 
 class CollectionButton(QWidget):
@@ -251,7 +252,10 @@ class CollectionWidget(QWidget):
         group_features = [
             (group_name, group_dict)
             for group_name, group_dict in self.tracks_viewer.tracks.features.items()
-            if group_dict["value_type"] == "bool" and group_name != "solution"
+            if group_dict["value_type"] == "bool"
+            and group_name != "solution"
+            # proofreading decisions: deleting the group would delete them all
+            and group_name not in QC_FEATURES
         ]
         group_dict = {}
         for group_name, _ in group_features:

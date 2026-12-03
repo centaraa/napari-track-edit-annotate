@@ -3,6 +3,11 @@
 The snapshots are built by hand with TracksSnapshot.from_arrays, so every distance and
 score below can be worked out on paper. Distances are in pixels (has_scale=False)
 unless a test says otherwise.
+
+Distance settings of the proofreaders are multiples of the nucleus diameter. The
+snapshots here have a diameter of 10 px in every frame unless a test says otherwise,
+so the defaults are: Jump min_step 0.5 -> 5 px; Close tracks close 1.0 -> 10 px,
+far 1.5 -> 15 px and duplicate 0.5 -> 5 px.
 """
 
 from __future__ import annotations
@@ -20,17 +25,24 @@ from napari_track_edit.proofreading import (
     run_proofreaders,
 )
 
+DIAMETER = 10.0
+
 
 def make_snapshot(
     tracks: dict[int, list[tuple]],
     parents: dict[int, int] | None = None,
     has_scale: bool = False,
+    default_diameter: float = DIAMETER,
+    frame_diameter=None,
 ) -> TracksSnapshot:
     """Build a snapshot from {track_id: [(t, *position), ...]}.
 
     Node ids are 1, 2, 3, ... in the order given. Consecutive nodes of a track are
     linked. ``parents`` maps a daughter track id to its mother track id: the last node
     of the mother is linked to the first node of the daughter.
+
+    ``frame_diameter``, if given, maps a frame to the diameter of every node in it
+    (NaN: unknown), so that the snapshot has a diameter per frame.
     """
     node_ids, times, positions, track_ids, edges = [], [], [], [], []
     first_node: dict[int, int] = {}
@@ -52,6 +64,9 @@ def make_snapshot(
         last_node[track_id] = previous
     for daughter, mother in (parents or {}).items():
         edges.append((last_node[mother], first_node[daughter]))
+    diameters = None
+    if frame_diameter is not None:
+        diameters = [frame_diameter(t) for t in times]
     return TracksSnapshot.from_arrays(
         node_ids=node_ids,
         times=times,
@@ -59,6 +74,8 @@ def make_snapshot(
         track_ids=track_ids,
         edges=edges,
         has_scale=has_scale,
+        diameters=diameters,
+        default_diameter=default_diameter,
     )
 
 
@@ -94,6 +111,8 @@ def test_jump_and_back_is_one_flag():
     assert flag.nodes == (n4, n5, n6)
     assert flag.edges == ((n4, n5), (n5, n6))
     assert flag.focus_node == n5
+    # the decision about the flag is stored on the node the track jumps to
+    assert flag.anchor_nodes == (n5,)
     assert flag.time_range == (4, 6)
     assert flag.track_ids == (1,)
     assert "jumps back" in flag.reason
@@ -113,18 +132,19 @@ def test_step_change_is_flagged_once():
     n4, n5 = node_at(snapshot, 1, 4), node_at(snapshot, 1, 5)
     assert flag.nodes == (n4, n5)
     assert flag.edges == ((n4, n5),)
+    assert flag.anchor_nodes == (n5,)
     assert flag.time_range == (4, 5)
     assert "doesn't come back" in flag.reason
 
 
 def test_slow_track_small_relative_jump_not_flagged():
-    # 0.5 px/frame and one 3 px step: 6x the median, but shorter than min_step = 5
+    # 0.5 px/frame and one 3 px step: 6x the median, but under min_step 0.5 × 10 px
     xs = [0, 0.5, 1, 1.5, 2, 5, 5.5, 6, 6.5, 7]
     snapshot = make_snapshot({1: straight(xs)})
 
     assert JumpProofreader().run(snapshot) == []
     # control: with a lower floor the same step is flagged
-    flags = JumpProofreader(min_step=1.0).run(snapshot)
+    flags = JumpProofreader(min_step=0.1).run(snapshot)
     assert len(flags) == 1
     assert flags[0].score == pytest.approx(3 / (2.5 * 0.5))
 
@@ -166,7 +186,7 @@ def test_jump_frame_gap_normalised_per_frame():
     points = [(t, 0.0, float(t)) for t in (0, 1, 2, 3, 5, 6, 7, 8)]
     assert JumpProofreader().run(make_snapshot({1: points})) == []
 
-    # 12 px over the 2-frame gap is 6 px/frame: above min_step = 5
+    # 12 px over the 2-frame gap is 6 px/frame: above min_step 0.5 × 10 px
     points = [
         (t, 0.0, x)
         for t, x in zip(
@@ -252,10 +272,12 @@ def test_close_tracks_id_swap():
     assert flag.detector == CloseTracksProofreader.name
     assert flag.score > 1
     assert "possible ID swap" in flag.reason
-    assert "detected twice" not in flag.reason  # closest is 6 > duplicate_dist 5
+    assert "detected twice" not in flag.reason  # closest 6 > duplicate 0.5 × 10
     assert flag.track_ids == (1, 2)
     assert flag.time_range == (4, 6)
     assert flag.focus_node == node_at(snapshot, 1, 6)
+    # both tracks' nodes in the last close frame, where they part
+    assert flag.anchor_nodes == (node_at(snapshot, 1, 6), node_at(snapshot, 2, 6))
     # nodes of both tracks from the first frame before to the last frame after
     expected = {node_at(snapshot, track, t) for track in (1, 2) for t in range(1, 10)}
     assert set(flag.nodes) == expected
@@ -310,7 +332,7 @@ def test_close_tracks_duplicate():
     # no swap (ratio 0), so the score is close_dist / (closest + close_dist / 10)
     assert flags[0].score == pytest.approx(10.0 / (2.0 + 1.0))
 
-    flags = CloseTracksProofreader(duplicate_dist=None).run(snapshot)
+    flags = CloseTracksProofreader(duplicate=None).run(snapshot)
     assert "detected twice" not in flags[0].reason
     assert flags[0].score < 1
 
@@ -367,6 +389,30 @@ def test_run_proofreaders_sorted_and_progress():
     assert progress[-1] == pytest.approx(1.0)
     assert all(0.0 <= value <= 1.0 for value in progress)
     assert progress == sorted(progress)
+
+
+def test_anchor_nodes_are_flag_nodes():
+    flags = run_proofreaders(
+        [JumpProofreader(), CloseTracksProofreader()], _mixed_snapshot()
+    )
+    assert {flag.detector for flag in flags} == {"Jump", "Close tracks"}
+    for flag in flags:
+        assert flag.anchor_nodes
+        assert set(flag.anchor_nodes) <= set(flag.nodes)
+        assert flag.focus_node in flag.anchor_nodes
+        expected = 2 if flag.detector == "Close tracks" else 1
+        assert len(set(flag.anchor_nodes)) == expected
+
+
+def test_close_tracks_anchor_nodes_across_missing_detection():
+    # track 2 has no node in frame 5; the anchors are still in the last close frame
+    p, q = crossing(6.0)
+    track_1 = p[:5] + q[5:]
+    track_2 = [node for node in q[:5] + p[5:] if node[0] != 5]
+    snapshot = make_snapshot({1: track_1, 2: track_2})
+    (flag,) = CloseTracksProofreader().run(snapshot)
+    t2 = flag.time_range[1]
+    assert flag.anchor_nodes == (node_at(snapshot, 1, t2), node_at(snapshot, 2, t2))
 
 
 def test_run_proofreaders_without_proofreaders():
@@ -456,7 +502,9 @@ def test_close_tracks_swap_found_across_missing_detection():
 
 def test_jump_and_return_flagged_with_window_one():
     xs = [0, 1, 2, 3, 4, 30, 6, 7, 8, 9]
-    flags = JumpProofreader(window=1, min_step=1).run(make_snapshot({1: straight(xs)}))
+    flags = JumpProofreader(window=1, min_step=0.1).run(
+        make_snapshot({1: straight(xs)})
+    )
     assert len(flags) == 1
     assert len(flags[0].nodes) == 3
 
@@ -480,6 +528,95 @@ def test_jump_swap_needs_both_links_shorter():
             + [(t, 0.0, 10.0) for t in range(6, 10)],
         }
     )
-    flags = JumpProofreader(min_step=1).run(snapshot)
+    flags = JumpProofreader(min_step=0.1).run(snapshot)
     assert len(flags) == 2
     assert all("possible ID swap" not in flag.reason for flag in flags)
+
+
+# ---------------------------------------------------------------------- diameter
+
+
+def _two_steps() -> list[tuple]:
+    """1 px/frame for 30 frames, with a 7 px step at 5 -> 6 and at 25 -> 26."""
+    xs = [t + (6 if t >= 6 else 0) + (6 if t >= 26 else 0) for t in range(30)]
+    return straight(xs)
+
+
+def test_jump_min_step_follows_diameter_per_frame():
+    # nuclei shrink from 20 px to 8 px in frame 15; the default is never used
+    snapshot = make_snapshot(
+        {1: _two_steps()},
+        default_diameter=1000.0,
+        frame_diameter=lambda t: 20.0 if t < 15 else 8.0,
+    )
+    assert snapshot.diameter_at(5) == pytest.approx(20.0)
+    assert snapshot.diameter_at(25) == pytest.approx(8.0)
+
+    flags = JumpProofreader().run(snapshot)
+
+    # the same 7 px step: under 0.5 × 20 px in frame 5, over 0.5 × 8 px in frame 25
+    assert len(flags) == 1
+    assert flags[0].time_range == (25, 26)
+    assert flags[0].score == pytest.approx(7 / 4)
+
+
+def test_jump_min_step_with_one_diameter():
+    # control: with 10 px everywhere both steps are over 5 px
+    flags = JumpProofreader().run(make_snapshot({1: _two_steps()}))
+    assert sorted(flag.time_range for flag in flags) == [(5, 6), (25, 26)]
+    assert all(flag.score == pytest.approx(7 / 5) for flag in flags)
+
+
+@pytest.mark.parametrize(("default", "n_flags"), [(20.0, 0), (8.0, 2)])
+def test_jump_unknown_diameters_use_default(default, n_flags):
+    snapshot = make_snapshot(
+        {1: _two_steps()}, default_diameter=default, frame_diameter=lambda t: np.nan
+    )
+    assert snapshot.frame_diameters == {}
+    assert len(JumpProofreader().run(snapshot)) == n_flags
+
+
+def test_jump_min_step_scales_with_diameter():
+    # one 7 px step: over 0.5 × 10 px but not over 1.0 × 10 px
+    snapshot = make_snapshot({1: _two_steps()[:20]})
+    assert len(JumpProofreader(min_step=0.5).run(snapshot)) == 1
+    assert JumpProofreader(min_step=1.0).run(snapshot) == []
+
+
+def _swapped_crossing(frame_diameter=None, default_diameter=DIAMETER):
+    p, q = crossing(6.0)
+    return make_snapshot(
+        {1: p[:5] + q[5:], 2: q[:5] + p[5:]},
+        default_diameter=default_diameter,
+        frame_diameter=frame_diameter,
+    )
+
+
+def test_close_tracks_use_diameter_per_frame():
+    # 10 px per frame from the data, a default of 1 px that is never used
+    snapshot = _swapped_crossing(frame_diameter=lambda t: 10.0, default_diameter=1.0)
+    (flag,) = CloseTracksProofreader().run(snapshot)
+    assert "within 10.0 px (1× the nucleus diameter of 10.0 px)" in flag.reason
+    assert flag.time_range == (4, 6)
+
+    # with 5 px nuclei the closest distance, 6 px, is not close
+    snapshot = _swapped_crossing(frame_diameter=lambda t: 5.0, default_diameter=10.0)
+    assert CloseTracksProofreader().run(snapshot) == []
+
+
+def test_close_tracks_distances_in_diameters():
+    snapshot = _swapped_crossing()
+    # close 0.5 × 10 px = 5 px: the closest distance, 6 px, is not close
+    assert CloseTracksProofreader(close=0.5).run(snapshot) == []
+    # apart 3 × 10 px = 30 px: the tracks are never that far apart before the run
+    assert CloseTracksProofreader(far=3.0).run(snapshot) == []
+    # duplicate 0.7 × 10 px = 7 px: closest 6 px is a possible duplicate
+    (flag,) = CloseTracksProofreader(duplicate=0.7).run(snapshot)
+    assert "detected twice" in flag.reason
+
+
+def test_close_tracks_reason_in_um():
+    p, q = crossing(6.0)
+    snapshot = make_snapshot({1: p[:5] + q[5:], 2: q[:5] + p[5:]}, has_scale=True)
+    (flag,) = CloseTracksProofreader().run(snapshot)
+    assert "nucleus diameter of 10.0 µm" in flag.reason

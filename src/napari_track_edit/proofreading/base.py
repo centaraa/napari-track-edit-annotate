@@ -37,6 +37,8 @@ class Flag:
         time_range: First and last frame the flag is about.
         track_ids: Tracks (tracklets) involved.
         edges: Edges the flag is about, as (source, target), if any.
+        anchor_nodes: Nodes that a person's decision about the flag is stored on
+            (see proofreading.annotations). Empty means the focus node.
     """
 
     detector: str
@@ -47,6 +49,7 @@ class Flag:
     time_range: tuple[int, int]
     track_ids: tuple[int, ...]
     edges: tuple[tuple[int, int], ...] = ()
+    anchor_nodes: tuple[int, ...] = ()
 
 
 class Proofreader(ABC):

@@ -1,7 +1,9 @@
 """Proofreaders that look for likely tracking errors in the motion of tracks.
 
 Distances are in world coordinates (see TracksSnapshot.positions): µm when the voxel
-size is set in µm, pixels otherwise.
+size is known, pixels otherwise. Distance settings are multiples of the nucleus
+diameter in the frame they apply to (TracksSnapshot.diameter_at), because nuclei can
+change size a lot over a movie (e.g. they get smaller with each cleavage division).
 """
 
 from __future__ import annotations
@@ -76,15 +78,17 @@ class JumpProofreader(Proofreader):
     For each edge, the step length per frame is compared with the median step of the
     same track in the ``window`` edges before and after it (the edge itself left out).
     The edge is flagged when its step is more than ``factor`` times that median and
-    also longer than ``min_step``. The lower limit keeps slow cells from being flagged
-    for small steps that are only large in relative terms.
+    also longer than ``min_step`` nucleus diameters (of the frame the edge starts in).
+    The lower limit keeps slow cells from being flagged for small steps that are only
+    large in relative terms.
 
     Edges at divisions are skipped: daughters always move off the mother's centre.
 
     Attributes:
         window: Number of edges before and after an edge to take the median over.
         factor: How many times the local median a step must be to be flagged.
-        min_step: Steps shorter than this (distance per frame) are never flagged.
+        min_step: Steps shorter than this many nucleus diameters per frame are never
+            flagged.
         min_reference: Smallest number of neighbouring edges needed for a median.
     """
 
@@ -92,7 +96,7 @@ class JumpProofreader(Proofreader):
 
     window: int = 3
     factor: float = 2.5
-    min_step: float = 5.0
+    min_step: float = 0.5
     min_reference: int = 2
 
     def run(
@@ -151,7 +155,8 @@ class JumpProofreader(Proofreader):
                 if len(reference) < self.min_reference:
                     continue
                 median = float(np.median(reference))
-                threshold = max(self.factor * median, self.min_step, _TINY)
+                floor = self.min_step * snapshot.diameter_at(times[row_a[i]])
+                threshold = max(self.factor * median, floor, _TINY)
                 if steps[j] <= threshold:
                     continue
                 row_back = -1
@@ -213,6 +218,7 @@ class JumpProofreader(Proofreader):
                     time_range=(ta, int(times[row_back]) if row_back >= 0 else tb),
                     track_ids=(track,),
                     edges=edges,
+                    anchor_nodes=(node_b,),
                 )
             )
         _report(progress, should_stop, 1.0)
@@ -250,11 +256,12 @@ class JumpProofreader(Proofreader):
 class CloseTracksProofreader(Proofreader):
     """Flags two tracks that come close for a few frames and are apart around it.
 
-    Two tracks are close in a frame when their centres are less than ``close_dist``
-    apart. A run of at least ``min_close_frames`` consecutive close frames is flagged
-    when the two tracks are more than ``far_dist`` apart at some frame within
-    ``flank_frames`` before the run, and again within ``flank_frames`` after it.
-    That is where a tracker can swap the two identities.
+    Two tracks are close in a frame when their centres are less than ``close``
+    nucleus diameters apart. A run of at least ``min_close_frames`` consecutive close
+    frames is flagged when the two tracks are more than ``far`` diameters apart at some
+    frame within ``flank_frames`` before the run, and again within ``flank_frames``
+    after it. That is where a tracker can swap the two identities. The diameter is the
+    one of each frame (TracksSnapshot.diameter_at).
 
     Sister cells after a division are not flagged by this rule, because they don't
     exist before the run.
@@ -265,26 +272,28 @@ class CloseTracksProofreader(Proofreader):
 
     The score compares two ways to continue the tracks' motion before the run to the
     first frame after it: with the links as they are, and with the two tracks swapped.
-    It is (error of current links) / (error of swapped links + ``close_dist``), so it
-    is above 1 when the swapped links fit better by more than ``close_dist``.
+    It is (error of current links) / (error of swapped links + close distance), so
+    it is above 1 when the swapped links fit better by more than the close distance.
 
     Attributes:
-        close_dist: Centre distance below which two tracks count as close.
-        far_dist: Centre distance above which two tracks count as apart.
+        close: Centre distance, in nucleus diameters, below which two tracks count as
+            close.
+        far: Centre distance, in nucleus diameters, above which two tracks count as
+            apart.
         min_close_frames: Fewest consecutive close frames to flag.
         flank_frames: Number of frames before and after the run to look for the
             tracks being apart.
-        duplicate_dist: Closest distance below which the reason also says that this
-            may be one nucleus detected twice. None turns this off.
+        duplicate: Closest distance, in nucleus diameters, below which the reason also
+            says that this may be one nucleus detected twice. None turns this off.
     """
 
     name = "Close tracks"
 
-    close_dist: float = 10.0
-    far_dist: float = 15.0
+    close: float = 1.0
+    far: float = 1.5
     min_close_frames: int = 2
     flank_frames: int = 3
-    duplicate_dist: float | None = 5.0
+    duplicate: float | None = 0.5
 
     def run(
         self,
@@ -311,7 +320,7 @@ class CloseTracksProofreader(Proofreader):
             if len(rows) < 2:
                 continue
             pairs = cKDTree(positions[rows]).query_pairs(
-                self.close_dist, output_type="ndarray"
+                self.close * snapshot.diameter_at(t), output_type="ndarray"
             )
             for i, j in pairs:
                 a, b = int(track_ids[rows[i]]), int(track_ids[rows[j]])
@@ -325,6 +334,9 @@ class CloseTracksProofreader(Proofreader):
 
         def both(a: int, b: int, t: int) -> bool:
             return (a, t) in row_at and (b, t) in row_at
+
+        def apart(a: int, b: int, t: int) -> bool:
+            return dist(a, b, t) > self.far * snapshot.diameter_at(t)
 
         flags = []
         for k, ((a, b), close_times) in enumerate(close.items()):
@@ -345,9 +357,9 @@ class CloseTracksProofreader(Proofreader):
                 ]
                 if not before or not after:
                     continue
-                if max(dist(a, b, t) for t in before) <= self.far_dist:
+                if not any(apart(a, b, t) for t in before):
                     continue
-                if max(dist(a, b, t) for t in after) <= self.far_dist:
+                if not any(apart(a, b, t) for t in after):
                     continue
                 flags.append(
                     self._make_flag(snapshot, row_at, a, b, run, before, after, unit)
@@ -387,15 +399,17 @@ class CloseTracksProofreader(Proofreader):
         swap = np.linalg.norm(pred_a - pos(b, t_out)) + np.linalg.norm(
             pred_b - pos(a, t_out)
         )
-        ratio = float(keep / (swap + self.close_dist))
+        t1, t2 = run[0], run[-1]
+        diameter = snapshot.diameter_at(t2)
+        close_dist = self.close * diameter
+        ratio = float(keep / (swap + close_dist))
 
         closest = min(float(np.linalg.norm(pos(a, t) - pos(b, t))) for t in run)
-        t1, t2 = run[0], run[-1]
         reason = (
-            f"Tracks {a} and {b} are within {self.close_dist:.1f} {unit} in frames "
-            f"{t1}–{t2} (closest {closest:.1f} {unit}), and more than "
-            f"{self.far_dist:.1f} {unit} apart within {self.flank_frames} frames "
-            "before and after."
+            f"Tracks {a} and {b} are within {close_dist:.1f} {unit} ({self.close:g}× "
+            f"the nucleus diameter of {diameter:.1f} {unit}) in frames {t1}–{t2} "
+            f"(closest {closest:.1f} {unit}), and more than {self.far:g} diameters "
+            f"apart within {self.flank_frames} frames before and after."
         )
         reason += (
             f" Continuing their earlier motion, the current links are off by "
@@ -403,10 +417,10 @@ class CloseTracksProofreader(Proofreader):
         )
         reason += ": possible ID swap." if ratio > 1 else "."
         score = ratio
-        if self.duplicate_dist is not None and closest < self.duplicate_dist:
+        if self.duplicate is not None and closest < self.duplicate * diameter:
             reason += " Very close: possibly one nucleus detected twice."
             # at most 10, when the two centres coincide
-            score = max(score, self.close_dist / (closest + 0.1 * self.close_dist))
+            score = max(score, close_dist / (closest + 0.1 * close_dist))
 
         nodes = tuple(
             int(snapshot.node_ids[row_at[track, t]])
@@ -422,4 +436,9 @@ class CloseTracksProofreader(Proofreader):
             focus_node=int(snapshot.node_ids[row_at[a, t2]]),
             time_range=(t1, t2),
             track_ids=(a, b),
+            # the two nodes where the tracks part, where a swap would show
+            anchor_nodes=(
+                int(snapshot.node_ids[row_at[a, t2]]),
+                int(snapshot.node_ids[row_at[b, t2]]),
+            ),
         )
