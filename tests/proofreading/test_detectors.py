@@ -1,0 +1,485 @@
+"""Tests for the proofreaders in napari_track_edit.proofreading.
+
+The snapshots are built by hand with TracksSnapshot.from_arrays, so every distance and
+score below can be worked out on paper. Distances are in pixels (has_scale=False)
+unless a test says otherwise.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+from napari_track_edit.proofreading import (
+    CloseTracksProofreader,
+    Flag,
+    JumpProofreader,
+    Proofreader,
+    ProofreadingStopped,
+    TracksSnapshot,
+    run_proofreaders,
+)
+
+
+def make_snapshot(
+    tracks: dict[int, list[tuple]],
+    parents: dict[int, int] | None = None,
+    has_scale: bool = False,
+) -> TracksSnapshot:
+    """Build a snapshot from {track_id: [(t, *position), ...]}.
+
+    Node ids are 1, 2, 3, ... in the order given. Consecutive nodes of a track are
+    linked. ``parents`` maps a daughter track id to its mother track id: the last node
+    of the mother is linked to the first node of the daughter.
+    """
+    node_ids, times, positions, track_ids, edges = [], [], [], [], []
+    first_node: dict[int, int] = {}
+    last_node: dict[int, int] = {}
+    next_id = 1
+    for track_id, points in tracks.items():
+        previous = None
+        for t, *position in points:
+            node_ids.append(next_id)
+            times.append(t)
+            positions.append(position)
+            track_ids.append(track_id)
+            if previous is not None:
+                edges.append((previous, next_id))
+            else:
+                first_node[track_id] = next_id
+            previous = next_id
+            next_id += 1
+        last_node[track_id] = previous
+    for daughter, mother in (parents or {}).items():
+        edges.append((last_node[mother], first_node[daughter]))
+    return TracksSnapshot.from_arrays(
+        node_ids=node_ids,
+        times=times,
+        positions=np.asarray(positions, dtype=float).reshape(len(node_ids), -1),
+        track_ids=track_ids,
+        edges=edges,
+        has_scale=has_scale,
+    )
+
+
+def straight(xs, y: float = 0.0, t0: int = 0) -> list[tuple]:
+    """Points (t, y, x) along a horizontal line, one per frame from t0."""
+    return [(t0 + k, y, float(x)) for k, x in enumerate(xs)]
+
+
+def node_at(snapshot: TracksSnapshot, track_id: int, t: int) -> int:
+    """Node id of a track at a time."""
+    rows = np.flatnonzero((snapshot.track_ids == track_id) & (snapshot.times == t))
+    assert len(rows) == 1
+    return int(snapshot.node_ids[rows[0]])
+
+
+# ---------------------------------------------------------------------- Jump
+
+
+def test_jump_and_back_is_one_flag():
+    # 1 px/frame, then 20 px out at frame 5 and back to the line at frame 6
+    xs = [0, 1, 2, 3, 4, 24, 6, 7, 8, 9, 10]
+    snapshot = make_snapshot({1: straight(xs)})
+
+    flags = JumpProofreader().run(snapshot)
+
+    assert len(flags) == 1
+    flag = flags[0]
+    assert flag.detector == JumpProofreader.name
+    # step 20, median 1, threshold max(2.5 * 1, 5) = 5
+    assert flag.score == pytest.approx(20 / 5)
+    assert flag.score > 1
+    n4, n5, n6 = (node_at(snapshot, 1, t) for t in (4, 5, 6))
+    assert flag.nodes == (n4, n5, n6)
+    assert flag.edges == ((n4, n5), (n5, n6))
+    assert flag.focus_node == n5
+    assert flag.time_range == (4, 6)
+    assert flag.track_ids == (1,)
+    assert "jumps back" in flag.reason
+    assert "px/frame" in flag.reason
+
+
+def test_step_change_is_flagged_once():
+    # the track goes on 26 px further and never comes back
+    xs = [0, 1, 2, 3, 4, 30, 31, 32, 33, 34]
+    snapshot = make_snapshot({1: straight(xs)})
+
+    flags = JumpProofreader().run(snapshot)
+
+    assert len(flags) == 1
+    flag = flags[0]
+    assert flag.score == pytest.approx(26 / 5)
+    n4, n5 = node_at(snapshot, 1, 4), node_at(snapshot, 1, 5)
+    assert flag.nodes == (n4, n5)
+    assert flag.edges == ((n4, n5),)
+    assert flag.time_range == (4, 5)
+    assert "doesn't come back" in flag.reason
+
+
+def test_slow_track_small_relative_jump_not_flagged():
+    # 0.5 px/frame and one 3 px step: 6x the median, but shorter than min_step = 5
+    xs = [0, 0.5, 1, 1.5, 2, 5, 5.5, 6, 6.5, 7]
+    snapshot = make_snapshot({1: straight(xs)})
+
+    assert JumpProofreader().run(snapshot) == []
+    # control: with a lower floor the same step is flagged
+    flags = JumpProofreader(min_step=1.0).run(snapshot)
+    assert len(flags) == 1
+    assert flags[0].score == pytest.approx(3 / (2.5 * 0.5))
+
+
+@pytest.mark.parametrize("n_nodes", [1, 2, 3])
+def test_jump_too_short_tracklet_not_flagged(n_nodes):
+    # with min_reference = 2 a tracklet needs at least 3 edges (4 nodes)
+    xs = [0, 1, 50][:n_nodes]
+    snapshot = make_snapshot({1: straight(xs)})
+    assert JumpProofreader().run(snapshot) == []
+
+
+def test_jump_min_reference():
+    # 3 edges: the last one has the 2 edges before it as reference
+    xs = [0, 1, 2, 50]
+    snapshot = make_snapshot({1: straight(xs)})
+
+    flags = JumpProofreader().run(snapshot)
+    assert len(flags) == 1
+    assert flags[0].time_range == (2, 3)
+
+    # asking for 3 reference edges: not enough edges in the tracklet
+    assert JumpProofreader(min_reference=3).run(snapshot) == []
+
+
+def test_jump_window_limits_reference():
+    # jump on the last edge: with window=1 there is only 1 reference edge (< 2)
+    xs = [0, 1, 2, 3, 50]
+    snapshot = make_snapshot({1: straight(xs)})
+
+    assert JumpProofreader(window=1).run(snapshot) == []
+    flags = JumpProofreader(window=3).run(snapshot)
+    assert len(flags) == 1
+    assert flags[0].time_range == (3, 4)
+
+
+def test_jump_frame_gap_normalised_per_frame():
+    # 1 px/frame with frame 4 missing: the 3 -> 5 edge is 2 px over 2 frames
+    points = [(t, 0.0, float(t)) for t in (0, 1, 2, 3, 5, 6, 7, 8)]
+    assert JumpProofreader().run(make_snapshot({1: points})) == []
+
+    # 12 px over the 2-frame gap is 6 px/frame: above min_step = 5
+    points = [
+        (t, 0.0, x)
+        for t, x in zip(
+            (0, 1, 2, 3, 5, 6, 7, 8), (0, 1, 2, 3, 15, 16, 17, 18), strict=True
+        )
+    ]
+    flags = JumpProofreader().run(make_snapshot({1: points}))
+    assert len(flags) == 1
+    assert flags[0].score == pytest.approx(6 / 5)
+    assert flags[0].time_range == (3, 5)
+    assert "Moves 6.0 px/frame between frames 3 and 5" in flags[0].reason
+
+
+def test_jump_skips_division_edges():
+    # the daughters start 30 px from the mother, which would be a jump in one tracklet
+    mother = straight([0, 1, 2, 3, 4])
+    d1 = straight([35, 36, 37, 38], y=30, t0=5)
+    d2 = straight([35, 36, 37, 38], y=-30, t0=5)
+    snapshot = make_snapshot({1: mother, 2: d1, 3: d2}, parents={2: 1, 3: 1})
+    assert JumpProofreader().run(snapshot) == []
+
+
+def test_jump_id_swap_between_two_tracks():
+    # two tracks 30 px apart in y swap their cells at frame 5
+    upper = straight(range(10), y=0)
+    lower = straight(range(10), y=30)
+    a = upper[:5] + lower[5:]
+    b = lower[:5] + upper[5:]
+    snapshot = make_snapshot({1: a, 2: b})
+
+    flags = JumpProofreader().run(snapshot)
+
+    assert len(flags) == 2
+    assert {flag.track_ids for flag in flags} == {(1,), (2,)}
+    for flag in flags:
+        assert "possible ID swap" in flag.reason
+
+
+def test_jump_3d():
+    points = [(t, float(t), 2.0 * t, 0.0) for t in range(10)]
+    points[5] = (5, 5.0, 10.0, 40.0)  # 40 px out in x at frame 5, back at frame 6
+    snapshot = make_snapshot({1: points})
+    assert snapshot.ndim_space == 3
+
+    flags = JumpProofreader().run(snapshot)
+    assert len(flags) == 1
+    assert len(flags[0].nodes) == 3
+    step = np.linalg.norm([1.0, 2.0, 40.0])
+    # the usual step is sqrt(5) px/frame, so the threshold is 2.5 * sqrt(5) > 5
+    assert flags[0].score == pytest.approx(step / (2.5 * np.sqrt(5.0)))
+
+
+def test_jump_unit_um_with_scale():
+    xs = [0, 1, 2, 3, 4, 30, 31, 32, 33, 34]
+    snapshot = make_snapshot({1: straight(xs)}, has_scale=True)
+    flags = JumpProofreader().run(snapshot)
+    assert "µm/frame" in flags[0].reason
+
+
+# ---------------------------------------------------------------------- Close
+
+
+def crossing(y_offset: float, n_frames: int = 11) -> tuple[list[tuple], list[tuple]]:
+    """Two cells moving towards each other along x, y_offset apart, 3 px/frame each.
+
+    They are within 10 px of each other in frames 4-6 when y_offset is at most 6,
+    and more than 15 px apart in frames 1-3 and 7-9.
+    """
+    p = [(t, 0.0, 3.0 * t) for t in range(n_frames)]
+    q = [(t, y_offset, 30.0 - 3.0 * t) for t in range(n_frames)]
+    return p, q
+
+
+def test_close_tracks_id_swap():
+    p, q = crossing(6.0)
+    # track 1 follows p up to frame 4 and q after it, track 2 the other way round
+    snapshot = make_snapshot({1: p[:5] + q[5:], 2: q[:5] + p[5:]})
+
+    flags = CloseTracksProofreader().run(snapshot)
+
+    assert len(flags) == 1
+    flag = flags[0]
+    assert flag.detector == CloseTracksProofreader.name
+    assert flag.score > 1
+    assert "possible ID swap" in flag.reason
+    assert "detected twice" not in flag.reason  # closest is 6 > duplicate_dist 5
+    assert flag.track_ids == (1, 2)
+    assert flag.time_range == (4, 6)
+    assert flag.focus_node == node_at(snapshot, 1, 6)
+    # nodes of both tracks from the first frame before to the last frame after
+    expected = {node_at(snapshot, track, t) for track in (1, 2) for t in range(1, 10)}
+    assert set(flag.nodes) == expected
+    assert len(flag.nodes) == len(expected)
+
+
+def test_close_tracks_crossing_without_swap():
+    p, q = crossing(6.0)
+    snapshot = make_snapshot({1: p, 2: q})
+
+    flags = CloseTracksProofreader().run(snapshot)
+
+    assert len(flags) == 1
+    assert flags[0].score < 1
+    assert "possible ID swap" not in flags[0].reason
+    assert "the current links are off by 0.0 px" in flags[0].reason
+
+
+def test_close_tracks_always_close_not_flagged():
+    snapshot = make_snapshot(
+        {1: straight(np.arange(10) * 3.0, y=0), 2: straight(np.arange(10) * 3.0, y=6)}
+    )
+    assert CloseTracksProofreader().run(snapshot) == []
+
+
+def test_close_tracks_sisters_not_flagged():
+    # the daughters stay 6 px apart for 3 frames and then move apart, but they
+    # don't exist before the division
+    mother = straight([0, 1, 2, 3, 4])
+    ys = [3.0, 3.0, 3.0, 9.0, 15.0, 21.0, 27.0, 33.0]
+    d1 = [(5 + k, y, 5.0) for k, y in enumerate(ys)]
+    d2 = [(5 + k, -y, 5.0) for k, y in enumerate(ys)]
+    snapshot = make_snapshot({1: mother, 2: d1, 3: d2}, parents={2: 1, 3: 1})
+    assert CloseTracksProofreader().run(snapshot) == []
+
+
+def test_close_tracks_too_few_close_frames_not_flagged():
+    p, q = crossing(6.0)
+    snapshot = make_snapshot({1: p, 2: q})
+    # close in frames 4-6 only: 3 frames
+    assert CloseTracksProofreader(min_close_frames=4).run(snapshot) == []
+
+
+def test_close_tracks_duplicate():
+    p, q = crossing(2.0)  # closest 2 px at frame 5
+    snapshot = make_snapshot({1: p, 2: q})
+
+    flags = CloseTracksProofreader().run(snapshot)
+    assert len(flags) == 1
+    assert "one nucleus detected twice" in flags[0].reason
+    assert "closest 2.0 px" in flags[0].reason
+    # no swap (ratio 0), so the score is close_dist / (closest + close_dist / 10)
+    assert flags[0].score == pytest.approx(10.0 / (2.0 + 1.0))
+
+    flags = CloseTracksProofreader(duplicate_dist=None).run(snapshot)
+    assert "detected twice" not in flags[0].reason
+    assert flags[0].score < 1
+
+
+def test_close_tracks_3d():
+    p, q = crossing(6.0)
+    p3 = [(t, 7.0, y, x) for t, y, x in p]
+    q3 = [(t, 7.0, y, x) for t, y, x in q]
+    snapshot = make_snapshot({1: p3[:5] + q3[5:], 2: q3[:5] + p3[5:]})
+    assert snapshot.ndim_space == 3
+
+    flags = CloseTracksProofreader().run(snapshot)
+    assert len(flags) == 1
+    assert flags[0].score > 1
+    assert "possible ID swap" in flags[0].reason
+
+
+# ---------------------------------------------------------------------- general
+
+
+def test_empty_snapshot():
+    snapshot = TracksSnapshot.from_arrays([], [], np.zeros((0, 2)), [], [])
+    assert snapshot.tracklets() == {}
+    assert snapshot.frames() == {}
+    assert JumpProofreader().run(snapshot) == []
+    assert CloseTracksProofreader().run(snapshot) == []
+    assert (
+        run_proofreaders([JumpProofreader(), CloseTracksProofreader()], snapshot) == []
+    )
+
+
+def _mixed_snapshot() -> TracksSnapshot:
+    """A crossing with an ID swap, plus a far-away track with a jump and back."""
+    p, q = crossing(6.0)
+    jumper = straight([0, 1, 2, 3, 4, 24, 6, 7, 8, 9, 10], y=500)
+    stepper = straight([0, 1, 2, 3, 4, 40, 41, 42, 43, 44], y=1000)
+    return make_snapshot({1: p[:5] + q[5:], 2: q[:5] + p[5:], 3: jumper, 4: stepper})
+
+
+def test_run_proofreaders_sorted_and_progress():
+    snapshot = _mixed_snapshot()
+    progress: list[float] = []
+
+    flags = run_proofreaders(
+        [JumpProofreader(), CloseTracksProofreader()], snapshot, progress.append
+    )
+
+    assert {flag.detector for flag in flags} == {"Jump", "Close tracks"}
+    scores = [flag.score for flag in flags]
+    assert scores == sorted(scores, reverse=True)
+    assert all(isinstance(flag, Flag) for flag in flags)
+
+    assert progress
+    assert progress[-1] == pytest.approx(1.0)
+    assert all(0.0 <= value <= 1.0 for value in progress)
+    assert progress == sorted(progress)
+
+
+def test_run_proofreaders_without_proofreaders():
+    progress: list[float] = []
+    assert run_proofreaders([], _mixed_snapshot(), progress.append) == []
+
+
+@pytest.mark.parametrize("proofreader", [JumpProofreader(), CloseTracksProofreader()])
+def test_should_stop_raises(proofreader):
+    snapshot = _mixed_snapshot()
+    with pytest.raises(ProofreadingStopped):
+        proofreader.run(snapshot, should_stop=lambda: True)
+    with pytest.raises(ProofreadingStopped):
+        run_proofreaders([proofreader], snapshot, should_stop=lambda: True)
+
+
+def test_should_stop_false_runs_to_end():
+    flags = run_proofreaders(
+        [JumpProofreader(), CloseTracksProofreader()],
+        _mixed_snapshot(),
+        should_stop=lambda: False,
+    )
+    assert flags
+
+
+class _CountingProofreader(Proofreader):
+    """Reports a few progress values and returns a flag with a given score."""
+
+    name = "Counting"
+
+    def __init__(self, score: float):
+        self.score = score
+
+    def run(self, snapshot, progress=None, should_stop=None):
+        for fraction in (0.0, 0.5, 2.0):  # 2.0: out of range on purpose
+            if progress is not None:
+                progress(fraction)
+        return [
+            Flag(
+                detector=self.name,
+                score=self.score,
+                reason="",
+                nodes=(),
+                focus_node=0,
+                time_range=(0, 0),
+                track_ids=(),
+            )
+        ]
+
+
+def test_run_proofreaders_scales_progress():
+    progress: list[float] = []
+    flags = run_proofreaders(
+        [_CountingProofreader(0.5), _CountingProofreader(3.0)],
+        _mixed_snapshot(),
+        progress.append,
+    )
+    assert [flag.score for flag in flags] == [3.0, 0.5]
+    # first proofreader covers 0-0.5, the second 0.5-1, and fractions are clamped
+    assert progress == pytest.approx([0.0, 0.25, 0.5, 0.5, 0.5, 0.75, 1.0, 1.0])
+
+
+def test_close_tracks_duplicate_score_is_capped():
+    p, q = crossing(0.0)  # the two centres coincide at frame 5
+    flags = CloseTracksProofreader().run(make_snapshot({1: p, 2: q}))
+    assert len(flags) == 1
+    assert flags[0].score == pytest.approx(10.0)
+
+
+def test_close_tracks_swap_score_is_bounded():
+    p, q = crossing(6.0)
+    flags = CloseTracksProofreader().run(
+        make_snapshot({1: p[:5] + q[5:], 2: q[:5] + p[5:]})
+    )
+    assert 1 < flags[0].score < 100
+
+
+def test_close_tracks_swap_found_across_missing_detection():
+    # track 2 has no node in frame 5 (e.g. both nuclei segmented as one)
+    p, q = crossing(6.0)
+    track_1 = p[:5] + q[5:]
+    track_2 = [node for node in q[:5] + p[5:] if node[0] != 5]
+    flags = CloseTracksProofreader().run(make_snapshot({1: track_1, 2: track_2}))
+    assert len(flags) == 1
+    assert "possible ID swap" in flags[0].reason
+
+
+def test_jump_and_return_flagged_with_window_one():
+    xs = [0, 1, 2, 3, 4, 30, 6, 7, 8, 9]
+    flags = JumpProofreader(window=1, min_step=1).run(make_snapshot({1: straight(xs)}))
+    assert len(flags) == 1
+    assert len(flags[0].nodes) == 3
+
+
+def test_jump_zero_min_step_and_still_track_no_error():
+    xs = [0, 0, 0, 0, 10, 10, 10, 10]
+    flags = JumpProofreader(min_step=0).run(make_snapshot({1: straight(xs)}))
+    assert len(flags) == 1
+    assert np.isfinite(flags[0].score)
+
+
+def test_jump_swap_needs_both_links_shorter():
+    # a1 -> b1 gets longer when swapped, so this is not reported as a swap
+    snapshot = make_snapshot(
+        {
+            1: [(t, 0.0, 0.0) for t in range(5)]
+            + [(5, 30.0, 0.0)]
+            + [(t, 30.0, 0.0) for t in range(6, 10)],
+            2: [(t, 0.0, 50.0) for t in range(5)]
+            + [(5, 0.0, 10.0)]
+            + [(t, 0.0, 10.0) for t in range(6, 10)],
+        }
+    )
+    flags = JumpProofreader(min_step=1).run(snapshot)
+    assert len(flags) == 2
+    assert all("possible ID swap" not in flag.reason for flag in flags)

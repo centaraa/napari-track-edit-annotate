@@ -39,6 +39,9 @@ contributions:
     - id: napari-track-edit.table
       python_name: napari_track_edit.application_menus.main_app:Table_LauncherWidget
       title: "Open Table menu"
+    - id: napari-track-edit.proofreading
+      python_name: napari_track_edit.application_menus.main_app:Proofreading_LauncherWidget
+      title: "Open Proofreading menu"
     - id: napari-track-edit.lineage_view
       python_name: napari_track_edit.application_menus.main_app:LineageView_LauncherWidget
       title: "Open Lineage View menu"
@@ -74,6 +77,8 @@ contributions:
       display_name: Widget - Groups
     - command: napari-track-edit.table
       display_name: Widget - Table
+    - command: napari-track-edit.proofreading
+      display_name: Widget - Proofreading
     - command: napari-track-edit.lineage_view
       display_name: Widget - Lineage View
   sample_data:
