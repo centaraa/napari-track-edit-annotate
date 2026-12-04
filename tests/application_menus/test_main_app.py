@@ -11,6 +11,7 @@ from napari_track_edit.application_menus.main_app import (
     LineageView_LauncherWidget,
     MainAppWidget,
     Proofreading_LauncherWidget,
+    ProofreadingSettings_LauncherWidget,
     StartupWidget,
     Table_LauncherWidget,
     Tracking_LauncherWidget,
@@ -46,6 +47,7 @@ def test_single_menu_widgets(qtbot, make_napari_viewer):
         Groups_LauncherWidget,
         Table_LauncherWidget,
         Proofreading_LauncherWidget,
+        ProofreadingSettings_LauncherWidget,
         LineageView_LauncherWidget,
     ]:
         n_docked_widgets = 0

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import logging
 from collections.abc import Callable
 from functools import partial
@@ -54,6 +55,17 @@ from napari_track_edit.membrane.io import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _record_geff_axes_scale(tracks: Tracks, source_path: Path | None) -> None:
+    """Remember whether funtracks put the positions of tracks loaded from a geff in
+    world units on import although the tracks have no scale (the geff's axes declare
+    one), so that proofreading does not scale them again."""
+    from napari_track_edit.proofreading.snapshot import record_geff_axes_scale
+
+    with contextlib.suppress(Exception):  # never let this break a load
+        record_geff_axes_scale(tracks, source_path)
+
 
 GEFF_SUFFIX = ".geff"
 
@@ -528,6 +540,7 @@ class TracksList(QGroupBox):
         if result is None:
             return
         tracks, name, source_path = result
+        _record_geff_axes_scale(tracks, source_path)
         # Report the object the list actually holds, so that tracks_loaded and
         # tracks_saved name the same object for the same tracks.
         tracks = self.add_tracks(tracks, name, select=False)
@@ -559,6 +572,7 @@ class TracksList(QGroupBox):
                 self, "Error", f"Failed to load example {sample_name}: {e}"
             )
             return
+        _record_geff_axes_scale(tracks, geff_dir)
         self.add_tracks(tracks, sample_name, select=True)
         self.tracks_loaded.emit(tracks, geff_dir)
 

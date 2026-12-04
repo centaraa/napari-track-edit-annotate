@@ -1,869 +1,781 @@
-"""Widget that runs proofreaders in the background and lists what they flag.
+"""The Proofreading tab: the next link to look at, and the review actions.
 
-Clicking a flag opens it: its nodes are selected and the view centres on it, so the
-user can check it and fix it with the normal editing tools (see issue #228).
+Scoring and settings are in the shared ProofreadingSession (the Proofreading settings
+tab changes them). This tab lists the links whose chosen score is at least a
+threshold, grouped per track (per pair of tracks for swaps), and shows one item at a
+time: the next one to fix. The full list can be shown too.
 
-Outcomes are recorded as qc_* node features, the annotation columns of the Table (see
-proofreading.annotations), so they are saved with the geff and come back on the next
-run. After a run, the widget keeps the net changes the user makes
-(recording.ChangeTracker), so an edit and its undo cancel out:
-
-- A flag with a net change in its nodes, or attributed to it because it was open when
-  the change was made, is "corrected". "Done && next" on a flag without one makes it
-  "accepted".
-- A net change that touches no flag is "missed": an error no check pointed to.
-- When changes are undone, the labels they caused are taken back.
-- The selection buttons mark any selected nodes as accepted, corrected or interesting.
+For an item: fix it with the normal editing tools (its status becomes "link changed"
+when one of its links no longer exists in the graph, so undo and redo need no
+bookkeeping), or press "Links correct" when it is right (qc_reviewed), or skip it.
 """
 
 from __future__ import annotations
 
 import contextlib
-import threading
+import html
 
 import napari
 import numpy as np
-import tracksdata as td
-from napari.qt.threading import FunctionWorker, create_worker
-from qtpy.QtCore import QObject, Qt, QTimer, Signal
+from qtpy.QtCore import QAbstractTableModel, QEvent, QModelIndex, Qt, QTimer
 from qtpy.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
+    QComboBox,
     QDoubleSpinBox,
-    QFormLayout,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
     QLabel,
     QProgressBar,
     QPushButton,
-    QSpinBox,
-    QTableWidget,
-    QTableWidgetItem,
+    QTableView,
     QVBoxLayout,
     QWidget,
 )
 
-from napari_track_edit.data_views.views_coordinator.tracks_viewer import TracksViewer
-from napari_track_edit.proofreading import (
-    CloseTracksProofreader,
-    Flag,
-    JumpProofreader,
-    Proofreader,
-    ProofreadingStopped,
-    TracksSnapshot,
-    run_proofreaders,
+from napari_track_edit.application_menus.proofreading_session import (
+    SCORE_INFO,
+    THRESHOLD_RANGE,
+    ProofreadingSession,
 )
-from napari_track_edit.proofreading.annotations import (
-    ACCEPTED,
-    CORRECTED,
-    MISSED,
-    QC_INTERESTING,
-    AutoLabels,
-    accept_flag,
-    apply_auto_labels,
-    ensure_qc_features,
+from napari_track_edit.proofreading import ReviewItem, review_items
+from napari_track_edit.proofreading.scores import (
+    SIZE_RATIO,
+    SIZE_Z,
+    STEP,
+    STEP_Z,
+    SWAP,
+)
+from napari_track_edit.proofreading.storage import (
+    INTERESTING,
+    REVIEWED,
+    ensure_features,
     existing_nodes,
-    flag_outcomes,
-    set_interesting,
-    write_outcome,
-    write_scores,
-)
-from napari_track_edit.proofreading.recording import ChangeTracker, is_structural
-from napari_track_edit.proofreading.snapshot import node_diameters
-
-COLUMNS = ["Score", "Check", "Frames", "Tracks", "Reason", "Outcome"]
-_SCORE, _CHECK, _FRAMES, _TRACKS, _REASON, _OUTCOME = range(len(COLUMNS))
-_FLAG_INDEX_ROLE = Qt.UserRole + 1
-
-#: Voxel size (µm) assumed when the tracks have none: z, y, x (2D: y, x).
-DEFAULT_VOXEL_SIZE = (1.0, 0.26, 0.26)
-_VOXEL_TOOLTIP = (
-    "Used when the tracks have no voxel size (scale): positions are then in pixels "
-    "and are multiplied by this. Tracks with a voxel size use theirs."
+    node_values,
+    parents_of,
+    set_nodes,
 )
 
+COLUMNS = ["Score", "Score type", "Frames", "Track(s)", "Status"]
+_SCORE, _FEATURE, _FRAMES, _TRACK, _STATUS = range(len(COLUMNS))
 
-class _SortItem(QTableWidgetItem):
-    """A table item that shows text but sorts by a key, e.g. frames as numbers."""
+#: Status shown for an item: a link of it was changed, all its links reviewed, or "".
+CHANGED_STATUS = "link changed"
+REVIEWED_STATUS = "reviewed"
 
-    def __init__(self, text: str, key: tuple):
-        super().__init__(text)
-        self.key = key
+#: Wait this long (ms) after the last change of the threshold box before listing.
+THRESHOLD_DELAY = 300
 
-    def __lt__(self, other: QTableWidgetItem) -> bool:
-        if isinstance(other, _SortItem):
-            return self.key < other.key
-        return super().__lt__(other)
-
-
-class _ProgressRelay(QObject):
-    """Carries progress from the worker thread to the widget in the main thread."""
-
-    progress = Signal(float)
+#: What the selection buttons mark, for the status line.
+MARK_NAMES = {
+    REVIEWED: "reviewed (qc_reviewed)",
+    INTERESTING: "biologically interesting (qc_interesting)",
+}
 
 
-def _spin(
-    value: float, minimum: float, maximum: float, step: float, decimals: int = 2
-) -> QDoubleSpinBox:
-    box = QDoubleSpinBox()
-    box.setRange(minimum, maximum)
-    box.setDecimals(decimals)
-    box.setSingleStep(step)
-    box.setValue(value)
-    return box
+class ReviewModel(QAbstractTableModel):
+    """The review items as a lazy table: only the shown rows are drawn."""
 
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.items: list[ReviewItem] = []
+        self.status: list[str] = []
 
-def _int_spin(value: int, minimum: int, maximum: int) -> QSpinBox:
-    box = QSpinBox()
-    box.setRange(minimum, maximum)
-    box.setValue(value)
-    return box
+    def set_items(self, items: list[ReviewItem]) -> None:  # noqa: D102
+        self.beginResetModel()
+        self.items = list(items)
+        self.status = [""] * len(self.items)
+        self._apply_sort()
+        self.endResetModel()
+
+    _sort_column = _SCORE
+    _sort_order = Qt.DescendingOrder
+
+    def _key(self, row: int):
+        item = self.items[row]
+        column = self._sort_column
+        if column == _SCORE:
+            return item.score
+        if column == _FEATURE:
+            return item.feature
+        if column == _FRAMES:
+            return item.time_range
+        if column == _TRACK:
+            return item.track_id
+        return self.status[row]
+
+    def _apply_sort(self) -> list[int]:
+        """Sort the rows; returns the old row of each new row."""
+        order = sorted(
+            range(len(self.items)),
+            key=self._key,
+            reverse=self._sort_order == Qt.DescendingOrder,
+        )
+        self.items = [self.items[i] for i in order]
+        self.status = [self.status[i] for i in order]
+        return order
+
+    def sort(self, column: int, order=Qt.AscendingOrder) -> None:
+        """Sort the rows (called by the view when a header is clicked).
+
+        The selection follows its item to the item's new row (persistent indexes).
+        """
+        self.layoutAboutToBeChanged.emit()
+        self._sort_column, self._sort_order = column, order
+        old_rows = self._apply_sort()
+        new_row = {old: new for new, old in enumerate(old_rows)}
+        persistent = self.persistentIndexList()
+        self.changePersistentIndexList(
+            persistent,
+            [
+                self.index(new_row[index.row()], index.column())
+                if index.isValid() and index.row() in new_row
+                else QModelIndex()
+                for index in persistent
+            ],
+        )
+        self.layoutChanged.emit()
+
+    def set_status(self, status: list[str]) -> None:
+        changed = [
+            i
+            for i, (a, b) in enumerate(zip(self.status, status, strict=True))
+            if a != b
+        ]
+        self.status = list(status)
+        if changed:
+            self.dataChanged.emit(
+                self.index(min(changed), _STATUS), self.index(max(changed), _STATUS)
+            )
+
+    def rowCount(self, parent=QModelIndex()) -> int:  # noqa: B008
+        return 0 if parent.isValid() else len(self.items)
+
+    def columnCount(self, parent=QModelIndex()) -> int:  # noqa: B008
+        return 0 if parent.isValid() else len(COLUMNS)
+
+    def headerData(self, section, orientation, role=Qt.DisplayRole):
+        if role == Qt.DisplayRole and orientation == Qt.Horizontal:
+            return COLUMNS[section]
+        return None
+
+    def data(self, index, role=Qt.DisplayRole):
+        if not index.isValid():
+            return None
+        item = self.items[index.row()]
+        column = index.column()
+        if role == Qt.DisplayRole:
+            if column == _SCORE:
+                return f"{item.score:.2f}"
+            if column == _FEATURE:
+                info = SCORE_INFO.get(item.feature)
+                return info.label if info else item.feature
+            if column == _FRAMES:
+                t0, t1 = item.time_range
+                return f"{t0}–{t1}"
+            if column == _TRACK:
+                return " & ".join(str(t) for t in item.track_ids)
+            if column == _STATUS:
+                return self.status[index.row()]
+        if role == Qt.ToolTipRole:
+            info = SCORE_INFO.get(item.feature)
+            if column == _FEATURE and info is not None:
+                return info.tooltip
+            return f"{len(item.links)} link(s): " + ", ".join(
+                f"{s}→{t}" for s, t in item.links
+            )
+        return None
 
 
 class ProofreadingWidget(QWidget):
-    """Run proofreaders on the shown tracks and step through what they flag."""
+    """List the links to look at and step through them, one at a time."""
 
     def __init__(self, viewer: napari.Viewer):
         super().__init__()
         self.viewer = viewer
-        self.tracks_viewer = TracksViewer.get_instance(viewer)
+        self.session = ProofreadingSession.get_instance(viewer)
+        self.tracks_viewer = self.session.tracks_viewer
 
-        self.flags: list[Flag] = []
-        self._run_tracks = None  # the Tracks object the current flags belong to
-        self._units_tracks = None  # the Tracks object the voxel size was set up for
-        self._changed_since_snapshot = False  # structural edits after the snapshot
-        self._followed_tracks = None  # Tracks whose action_applied we listen to
-        self._filling = False  # True while the table is filled
-        self._worker: FunctionWorker | None = None
-        self._stop_event = threading.Event()
-        self._relay = _ProgressRelay()
-        self._relay.progress.connect(self._on_progress)
-
-        # outcome recording, active after a finished run
-        self._tracker: ChangeTracker | None = None
-        self._auto = AutoLabels()
-        self._open_flag: int | None = None  # index of the flag the user has open
-        self._corrected: dict[int, list[str]] = {}  # flag index -> net changes
-        self._flags_of_node: dict[int, list[int]] = {}
-        self._update_pending = False
+        self._status_pending = False
+        self._closed = False  # set by cleanup: the dock is going
+        self._row_at_press: int | None = None
+        self._quiet_selection = False  # True while the list re-selects an item
+        self._threshold_timer = QTimer(self)
+        self._threshold_timer.setSingleShot(True)
+        self._threshold_timer.setInterval(THRESHOLD_DELAY)
+        self._threshold_timer.timeout.connect(self._on_threshold_edited)
 
         layout = QVBoxLayout()
-        layout.addWidget(self._make_settings())
-        layout.addLayout(self._make_run_controls())
-        layout.addWidget(self._make_results())
+        layout.addWidget(self._make_scoring())
+        layout.addWidget(self._make_current())
+        layout.addWidget(self._make_list())
         layout.addWidget(self._make_selection_box())
         self.setLayout(layout)
 
+        session = self.session
+        session.progress.connect(self._on_progress)
+        session.message.connect(self.status.setText)
+        session.running_changed.connect(self._on_running_changed)
+        session.scores_changed.connect(self._on_scores_changed)
+        session.thresholds_changed.connect(self._sync_threshold)
         self.tracks_viewer.tracks_updated.connect(self._on_tracks_updated)
-        self._update_units()
+        # a tab opened again shows the session's state
+        self._on_running_changed(session.running)
+        if session.scores is not None:
+            self._on_scores_changed(False)
+        self._update_current()
 
     # ---------------------------------------------------------------- layout
 
-    def _make_settings(self) -> QWidget:
-        box = QGroupBox("Settings")
-        form = QFormLayout()
-
-        voxel_row = QHBoxLayout()
-        self.voxel_spins = [
-            _spin(v, 0.001, 1000.0, 0.01, 3) for v in DEFAULT_VOXEL_SIZE
-        ]
-        for spin in self.voxel_spins:
-            spin.setSuffix(" µm")
-            voxel_row.addWidget(spin)
-        # the user's own voxel size, kept while tracks with their own scale are shown
-        self._user_voxel = list(DEFAULT_VOXEL_SIZE)
-        for i, spin in enumerate(self.voxel_spins):
-            spin.valueChanged.connect(lambda value, i=i: self._remember_voxel(i, value))
-        self.voxel_label = QLabel("Voxel size (z, y, x)")
-        self.voxel_label.setToolTip(_VOXEL_TOOLTIP)
-        form.addRow(self.voxel_label, voxel_row)
-
-        self.per_frame = QCheckBox("Nucleus diameter per frame, from the data")
-        self.per_frame.setChecked(True)
-        self.per_frame.setToolTip(
-            "Measure the nucleus diameter in each frame from the nodes' sizes "
-            "(num_pixels or area): the median over a few frames. Distances below are "
-            "multiples of it, so they follow nuclei getting smaller over the movie."
-        )
-        form.addRow(self.per_frame)
-
-        diameter_row = QHBoxLayout()
-        self.diameter = _spin(10.0, 0.01, 10000.0, 1.0)
-        self.diameter.setSuffix(" µm")
-        self.diameter.setToolTip(
-            "Nucleus diameter where it is not known per frame, and everywhere when "
-            "'per frame' is off."
-        )
-        self.diameter_button = QPushButton("From data")
-        self.diameter_button.setToolTip(
-            "Set it to the median over all nodes, and show the range over the movie."
-        )
-        self.diameter_button.clicked.connect(self.set_diameter_from_data)
-        diameter_row.addWidget(self.diameter)
-        diameter_row.addWidget(self.diameter_button)
-        form.addRow("Nucleus diameter", diameter_row)
-
-        self.jump_box = QGroupBox("Jumps: a track moves much further than usual")
-        self.jump_box.setCheckable(True)
-        jump_form = QFormLayout()
-        self.jump_window = _int_spin(3, 2, 50)
-        self.jump_window.setToolTip(
-            "Number of edges before and after an edge to compare it with."
-        )
-        self.jump_factor = _spin(2.5, 1.0, 100.0, 0.5)
-        self.jump_factor.setToolTip(
-            "Flag a step longer than this many times the median step around it."
-        )
-        self.jump_min = _spin(0.5, 0.01, 100.0, 0.1)
-        self.jump_min.setToolTip(
-            "Never flag steps shorter than this many nucleus diameters per frame."
-        )
-        jump_form.addRow("Window (frames)", self.jump_window)
-        jump_form.addRow("Factor over median", self.jump_factor)
-        jump_form.addRow("Shortest jump (× diameter)", self.jump_min)
-        self.jump_box.setLayout(jump_form)
-
-        self.close_box = QGroupBox("Close tracks: possible ID swap")
-        self.close_box.setCheckable(True)
-        close_form = QFormLayout()
-        self.close_dist = _spin(1.0, 0.01, 100.0, 0.1)
-        self.close_dist.setToolTip("Centres closer than this count as close.")
-        self.far_dist = _spin(1.5, 0.01, 100.0, 0.1)
-        self.far_dist.setToolTip("Centres further apart than this count as apart.")
-        self.min_close_frames = _int_spin(2, 1, 100)
-        self.flank_frames = _int_spin(3, 1, 100)
-        self.flank_frames.setToolTip(
-            "Frames before and after the close stretch in which the tracks must be "
-            "apart at least once."
-        )
-        self.duplicate_dist = _spin(0.5, 0.0, 100.0, 0.1)
-        self.duplicate_dist.setToolTip(
-            "Closer than this: also say it may be one nucleus detected twice. "
-            "0 turns this off."
-        )
-        close_form.addRow("Close (× diameter)", self.close_dist)
-        close_form.addRow("Apart (× diameter)", self.far_dist)
-        close_form.addRow("Close for at least (frames)", self.min_close_frames)
-        close_form.addRow("Apart within (frames)", self.flank_frames)
-        close_form.addRow("Duplicate (× diameter)", self.duplicate_dist)
-        self.close_box.setLayout(close_form)
-
-        form.addRow(self.jump_box)
-        form.addRow(self.close_box)
-        box.setLayout(form)
-        return box
-
-    def _make_run_controls(self) -> QVBoxLayout:
+    def _make_scoring(self) -> QWidget:
+        box = QGroupBox("Scoring")
         layout = QVBoxLayout()
+
+        pick_row = QHBoxLayout()
+        self.review_by = QComboBox()
+        for i, (key, info) in enumerate(SCORE_INFO.items()):
+            self.review_by.addItem(info.label, key)
+            self.review_by.setItemData(i, info.tooltip, Qt.ToolTipRole)
+        self.review_by.setToolTip(
+            "The score to list the links by. All scores are computed for every link; "
+            "the Proofreading settings tab shows their distributions."
+        )
+        self.review_by.currentIndexChanged.connect(self._on_review_by_changed)
+        self.threshold = QDoubleSpinBox()
+        self.threshold.setRange(*THRESHOLD_RANGE)
+        self.threshold.setDecimals(2)
+        self.threshold.setSingleStep(0.5)
+        self._set_threshold_box(self.session.thresholds[self.review_by.currentData()])
+        self.threshold.setToolTip("List the links whose chosen score is at least this.")
+        # list shortly after the value changes, at once when editing is finished
+        self.threshold.valueChanged.connect(self._threshold_timer.start)
+        self.threshold.editingFinished.connect(self._on_threshold_edited)
+        pick_row.addWidget(QLabel("List by"))
+        pick_row.addWidget(self.review_by, stretch=1)
+        pick_row.addWidget(QLabel("at least"))
+        pick_row.addWidget(self.threshold)
+        layout.addLayout(pick_row)
+
         buttons = QHBoxLayout()
-        self.run_button = QPushButton("Run")
-        self.run_button.clicked.connect(self.run)
+        self.run_button = QPushButton("Score all links")
+        self.run_button.setToolTip(
+            "Score every link and store the scores: as edge attributes, and on the "
+            "links' target nodes (qc_in_*), only for each node's original link "
+            "(qc_parent0): links you have changed or added keep the values of the "
+            "original link, or none. The first time, every node's parent is recorded "
+            "(qc_parent0)."
+        )
+        self.run_button.clicked.connect(lambda: self.session.run())
         self.stop_button = QPushButton("Stop")
+        self.stop_button.setToolTip(
+            "Stop the scoring. Scores from an earlier scoring of these tracks are kept."
+        )
         self.stop_button.setEnabled(False)
-        self.stop_button.clicked.connect(self.stop)
+        self.stop_button.clicked.connect(self.session.stop)
         buttons.addWidget(self.run_button)
         buttons.addWidget(self.stop_button)
         layout.addLayout(buttons)
+
+        self.live = QCheckBox("Update the scores after each edit")
+        self.live.setChecked(self.session.live)
+        self.live.setToolTip(
+            "After you change the tracks (also undo and redo), score all links again "
+            "in the background: correcting a link changes the scores of the links it "
+            "is compared with. The list and the links' edge attributes are updated; "
+            "the nodes' qc_in_* keep the values of the last 'Score all links'."
+        )
+        self.live.toggled.connect(self._on_live_toggled)
+        layout.addWidget(self.live)
 
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
         layout.addWidget(self.progress_bar)
-
         self.status = QLabel("")
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
-        return layout
+        box.setLayout(layout)
+        return box
 
-    def _make_results(self) -> QWidget:
-        box = QGroupBox("Flags")
+    def _make_current(self) -> QWidget:
+        box = QGroupBox("Next to fix")
         layout = QVBoxLayout()
+        self.position_label = QLabel("Score the links to start.")
+        self.position_label.setWordWrap(True)
+        layout.addWidget(self.position_label)
+        self.item_label = QLabel("")
+        self.item_label.setWordWrap(True)
+        self.item_label.setTextFormat(Qt.RichText)
+        layout.addWidget(self.item_label)
 
-        self.table = QTableWidget(0, len(COLUMNS))
-        self.table.setHorizontalHeaderLabels(COLUMNS)
+        row = QHBoxLayout()
+        self.previous_button = QPushButton("◀ Previous")
+        self.previous_button.setToolTip("Go to the previous open item.")
+        self.previous_button.clicked.connect(lambda: self.go_to_next(forward=False))
+        self.show_button = QPushButton("Show")
+        self.show_button.setToolTip(
+            "Select the item's nodes and centre the view on it."
+        )
+        self.show_button.clicked.connect(self.show_current)
+        self.skip_button = QPushButton("Skip ▶")
+        self.skip_button.setToolTip(
+            "Go to the next open item without marking this one."
+        )
+        self.skip_button.clicked.connect(lambda: self.go_to_next(forward=True))
+        row.addWidget(self.previous_button)
+        row.addWidget(self.show_button)
+        row.addWidget(self.skip_button)
+        layout.addLayout(row)
+        self.correct_button = QPushButton("Links correct ✓ — next")
+        self.correct_button.setToolTip(
+            "The item's links are correct: mark them reviewed (qc_reviewed) and go to "
+            "the next open item. Links you changed count as wrong on their own."
+        )
+        self.correct_button.clicked.connect(self.links_correct_and_next)
+        layout.addWidget(self.correct_button)
+        box.setLayout(layout)
+        return box
+
+    def _make_list(self) -> QWidget:
+        box = QWidget()
+        layout = QVBoxLayout()
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.show_list = QCheckBox("Show the full list")
+        self.show_list.setChecked(False)
+        layout.addWidget(self.show_list)
+
+        self.model = ReviewModel(self)
+        self.table = QTableView()
+        self.table.setModel(self.model)
+        self.table.setSortingEnabled(True)
+        self.table.sortByColumn(_SCORE, Qt.DescendingOrder)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SingleSelection)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.verticalHeader().setVisible(False)
-        header = self.table.horizontalHeader()
-        header.setSectionResizeMode(QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(_REASON, QHeaderView.Stretch)
-        self.table.setWordWrap(True)
-        self.table.itemSelectionChanged.connect(self._on_row_selected)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.table.selectionModel().selectionChanged.connect(self._on_row_selected)
+        # sorting moves the selected item to another row: show where it is now
+        self.model.layoutChanged.connect(self._update_current)
+        self.table.clicked.connect(self._on_row_clicked)
+        self.table.viewport().installEventFilter(self)
+        self.table.setVisible(False)
+        self.show_list.toggled.connect(self.table.setVisible)
         layout.addWidget(self.table)
-
-        self.record_edits = QCheckBox("Record my edits as outcomes")
-        self.record_edits.setChecked(True)
-        self.record_edits.setToolTip(
-            "After a run, net changes to a flag make it 'corrected', and net changes "
-            "that touch no flag are 'missed'. Undoing a change takes its label back."
-        )
-        layout.addWidget(self.record_edits)
-
-        self.open_label = QLabel("")
-        self.open_label.setWordWrap(True)
-        layout.addWidget(self.open_label)
-
-        navigation = QHBoxLayout()
-        self.previous_button = QPushButton("Previous")
-        self.previous_button.setToolTip("Go to the previous flag without an outcome.")
-        self.previous_button.clicked.connect(lambda: self.go_to_next(forward=False))
-        self.done_button = QPushButton("Done && next")
-        self.done_button.setToolTip(
-            "Close the open flag: 'corrected' if you changed it, 'accepted' if not. "
-            "Then go to the next flag without an outcome."
-        )
-        self.done_button.clicked.connect(self.done_and_next)
-        navigation.addWidget(self.previous_button)
-        navigation.addWidget(self.done_button)
-        layout.addLayout(navigation)
-
         box.setLayout(layout)
         return box
 
     def _make_selection_box(self) -> QWidget:
-        box = QGroupBox("Selected nodes")
+        box = QGroupBox("Mark the selected nodes")
         row = QHBoxLayout()
-        self.accept_selection_button = QPushButton("Accepted")
-        self.accept_selection_button.setToolTip(
-            "Mark the selected nodes as looked at and correct (qc_outcome)."
+        self.reviewed_button = QPushButton("Incoming link reviewed")
+        self.reviewed_button.setToolTip(
+            "Mark the incoming links of the selected nodes as reviewed (qc_reviewed), "
+            "or unmark them if all are marked already."
         )
-        self.accept_selection_button.clicked.connect(
-            lambda: self.mark_selection(ACCEPTED)
-        )
-        self.correct_selection_button = QPushButton("Corrected")
-        self.correct_selection_button.setToolTip(
-            "Mark the selected nodes as corrected (qc_outcome)."
-        )
-        self.correct_selection_button.clicked.connect(
-            lambda: self.mark_selection(CORRECTED)
-        )
-        self.interesting_button = QPushButton("Interesting")
+        self.reviewed_button.clicked.connect(lambda: self.toggle_selection(REVIEWED))
+        self.interesting_button = QPushButton("Biologically interesting")
         self.interesting_button.setToolTip(
             "Mark the selected nodes as biologically interesting (qc_interesting), "
             "or unmark them if all are marked already."
         )
-        self.interesting_button.clicked.connect(self.toggle_interesting)
-        row.addWidget(self.accept_selection_button)
-        row.addWidget(self.correct_selection_button)
+        self.interesting_button.clicked.connect(
+            lambda: self.toggle_selection(INTERESTING)
+        )
+        row.addWidget(self.reviewed_button)
         row.addWidget(self.interesting_button)
         box.setLayout(row)
         return box
 
-    # ---------------------------------------------------------------- settings
+    # ---------------------------------------------------------------- session
 
-    def voxel_size(self) -> tuple[float, ...]:
-        """The spatial voxel size in use: the tracks' own, or the one entered."""
-        tracks = self.tracks_viewer.tracks
-        n_space = len(self.voxel_spins) if tracks is None else tracks.ndim - 1
-        if tracks is not None and tracks.scale is not None:
-            return tuple(float(v) for v in tracks.scale[1:])
-        return tuple(spin.value() for spin in self.voxel_spins[-n_space:])
+    @property
+    def scores(self):
+        return self.session.scores
 
-    def _remember_voxel(self, index: int, value: float) -> None:
-        """Keep a value the user typed (not one copied from the tracks' scale)."""
-        if self.voxel_spins[index].isEnabled():
-            self._user_voxel[index] = value
-
-    def _update_units(self) -> None:
-        """Show the voxel size boxes that fit the shown tracks."""
-        tracks = self.tracks_viewer.tracks
-        if tracks is self._units_tracks:
-            return
-        self._units_tracks = tracks
-        n_space = 3 if tracks is None else tracks.ndim - 1
-        for i, spin in enumerate(self.voxel_spins):
-            spin.setVisible(i >= len(self.voxel_spins) - n_space)
-        self.voxel_label.setText(
-            "Voxel size (z, y, x)" if n_space == 3 else "Voxel size (y, x)"
-        )
-        if tracks is not None and tracks.scale is not None:
-            for spin, value in zip(
-                self.voxel_spins[-n_space:], tracks.scale[1:], strict=True
-            ):
-                spin.setEnabled(False)
-                spin.setValue(float(value))
-            for spin in self.voxel_spins[:-n_space]:
-                spin.setEnabled(False)
-            self.voxel_label.setToolTip("The voxel size of the tracks.")
-        else:
-            # back to the user's own values
-            for spin, value in zip(self.voxel_spins, self._user_voxel, strict=True):
-                spin.setEnabled(True)
-                spin.setValue(value)
-            self.voxel_label.setToolTip(_VOXEL_TOOLTIP)
-        if tracks is not None:
-            self.set_diameter_from_data(quiet=True)
-
-    def set_diameter_from_data(self, quiet: bool = False) -> None:
-        """Set the nucleus diameter to the median over all nodes, and show the range
-        of the per-frame diameter."""
-        tracks = self.tracks_viewer.tracks
-        if tracks is None:
-            return
-        graph = tracks.graph_solution
-        if len(graph.node_ids()) == 0:
-            return
-        time_key = tracks.features.time_key
-        df = graph.node_attrs(attr_keys=[td.DEFAULT_ATTR_KEYS.NODE_ID, time_key])
-        node_ids = df[td.DEFAULT_ATTR_KEYS.NODE_ID].to_numpy()
-        diameters = node_diameters(tracks, node_ids, self.voxel_size())
-        known = None if diameters is None else np.isfinite(diameters)
-        if diameters is None or not np.any(known):
-            if not quiet:
-                self.status.setText("The tracks have no num_pixels or area to use.")
-            return
-        self.diameter.setValue(float(np.median(diameters[known])))
-        times = df[time_key].to_numpy()[known]
-        first, last = times.min(), times.max()
-        at_first = float(np.median(diameters[known][times == first]))
-        at_last = float(np.median(diameters[known][times == last]))
-        self.status.setText(
-            f"Nucleus diameter: {at_first:.1f} µm in frame {first}, {at_last:.1f} µm "
-            f"in frame {last}; median {self.diameter.value():.1f} µm."
-        )
-
-    def proofreaders(self) -> list[Proofreader]:
-        """The proofreaders the settings ask for (distances in nucleus diameters)."""
-        proofreaders: list[Proofreader] = []
-        if self.jump_box.isChecked():
-            proofreaders.append(
-                JumpProofreader(
-                    window=self.jump_window.value(),
-                    factor=self.jump_factor.value(),
-                    min_step=self.jump_min.value(),
-                )
-            )
-        if self.close_box.isChecked():
-            duplicate = self.duplicate_dist.value()
-            proofreaders.append(
-                CloseTracksProofreader(
-                    close=self.close_dist.value(),
-                    far=self.far_dist.value(),
-                    min_close_frames=self.min_close_frames.value(),
-                    flank_frames=self.flank_frames.value(),
-                    duplicate=duplicate if duplicate > 0 else None,
-                )
-            )
-        return proofreaders
-
-    # ---------------------------------------------------------------- running
-
-    def run(self) -> None:
-        """Copy the tracks and run the chosen proofreaders in a background thread."""
-        if self._worker is not None:
-            return
-        tracks = self.tracks_viewer.tracks
-        if tracks is None:
-            self.status.setText("Load tracks first.")
-            return
-        proofreaders = self.proofreaders()
-        if not proofreaders:
-            self.status.setText("Turn on at least one check.")
-            return
-
-        # record what was done on the old flags, then start afresh
-        self._finish_recording()
-
-        # copy on the main thread, so edits during the run can't change what it reads
-        snapshot = TracksSnapshot.from_tracks(
-            tracks,
-            voxel_size=self.voxel_size(),
-            default_diameter=self.diameter.value(),
-            diameter_per_frame=self.per_frame.isChecked(),
-        )
-        self._run_tracks = tracks
-        self._follow(tracks)
-        self._changed_since_snapshot = False
-        self._stop_event = threading.Event()
-        self._set_flags([])
-        self.progress_bar.setValue(0)
-        self.status.setText(f"Checking {len(snapshot.node_ids)} nodes...")
-
-        worker = create_worker(
-            run_proofreaders,
-            proofreaders,
-            snapshot,
-            self._relay.progress.emit,
-            self._stop_event.is_set,
-            _start_thread=False,
-            # _on_errored handles errors: Stop is not an error, and real errors are
-            # raised there once (by default superqt would raise them as well)
-            _ignore_errors=True,
-        )
-        worker.returned.connect(self._on_returned)
-        worker.errored.connect(self._on_errored)
-        worker.finished.connect(self._on_finished)
-        self._worker = worker
-        self.run_button.setEnabled(False)
-        self.stop_button.setEnabled(True)
-        worker.start()
-
-    def stop(self) -> None:
-        """Ask a running check to stop. It stops at its next progress check."""
-        self._stop_event.set()
+    @property
+    def snapshot(self):
+        return self.session.snapshot
 
     @property
     def running(self) -> bool:
-        return self._worker is not None
+        return self.session.running
+
+    def run(self, live: bool = False) -> None:
+        """Score the links (see ProofreadingSession.run)."""
+        self.session.run(live=live)
+
+    def stop(self) -> None:
+        self.session.stop()
 
     def _on_progress(self, fraction: float) -> None:
         self.progress_bar.setValue(round(100 * fraction))
 
-    def _on_returned(self, flags: list[Flag]) -> None:
-        tracks = self._run_tracks
-        if self.tracks_viewer.tracks is not tracks:
-            # other tracks were loaded during the run
-            self._drop_run()
-            self.status.setText("Other tracks were loaded during the run. Run again.")
-            return
-        added = ensure_qc_features(tracks)
-        if not write_scores(tracks, flags) and added:
-            # nothing written, so nothing refreshed: show the new columns
-            tracks.refresh.emit()
-        self._set_flags(flags)
-        # record the net changes from now on; edits made during the run are not
-        # recorded, because the flags were not known yet
-        self._tracker = ChangeTracker(tracks)
-        self._auto = AutoLabels()
-        self.progress_bar.setValue(100)
-        if self._changed_since_snapshot:
-            self._show_out_of_date()
-        else:
-            self.status.setText(
-                f"{len(flags)} flags. Click one to go to it."
-                if flags
-                else "Nothing flagged with these settings."
-            )
+    def _on_running_changed(self, running: bool) -> None:
+        self.run_button.setEnabled(not running)
+        self.stop_button.setEnabled(running)
 
-    def _on_errored(self, error: Exception) -> None:
-        # no flags: nothing to record edits against
-        self._drop_run()
-        if isinstance(error, ProofreadingStopped):
-            self.status.setText("Stopped.")
-        else:
-            self.status.setText(f"The check failed: {error}")
-            raise error
+    def _on_scores_changed(self, live: bool) -> None:
+        self.update_review_list(keep_progress=live)
+        if self._selected_row() is None:
+            # show the first open item, without moving the view; also after a live
+            # update in which the item shown dropped below the threshold
+            self._select_quietly(self._next_open_row(-1, forward=True))
+        self._update_current()
 
-    def _on_finished(self) -> None:
-        self._worker = None
-        self.run_button.setEnabled(True)
-        self.stop_button.setEnabled(False)
-
-    def _drop_run(self) -> None:
-        """Forget the run: no flags, no recording."""
-        self._tracker = None
-        self._run_tracks = None
-        self._follow(None)
-
-    # ---------------------------------------------------------------- results
-
-    def _set_flags(self, flags: list[Flag]) -> None:
-        self.flags = list(flags)
-        self._open_flag = None
-        self._corrected = {}
-        self._flags_of_node = {}
-        for index, flag in enumerate(self.flags):
-            for node in flag.nodes:
-                self._flags_of_node.setdefault(int(node), []).append(index)
-        self._filling = True
+    def _set_threshold_box(self, value: float) -> None:
+        """Show a threshold without listing again (no valueChanged), with the unit
+        of the chosen score."""
+        unit = SCORE_INFO[self.review_by.currentData()].unit
+        self.threshold.blockSignals(True)
         try:
-            self.table.setSortingEnabled(False)
-            self.table.setRowCount(len(self.flags))
-            for row, flag in enumerate(self.flags):
-                score = QTableWidgetItem()
-                score.setData(Qt.DisplayRole, round(flag.score, 2))
-                score.setData(_FLAG_INDEX_ROLE, row)
-                t0, t1 = flag.time_range
-                items = {
-                    _SCORE: score,
-                    _CHECK: QTableWidgetItem(flag.detector),
-                    _FRAMES: _SortItem(f"{t0}–{t1}" if t1 != t0 else str(t0), (t0, t1)),
-                    _TRACKS: _SortItem(
-                        ", ".join(str(t) for t in flag.track_ids), flag.track_ids
-                    ),
-                    _REASON: QTableWidgetItem(flag.reason),
-                    _OUTCOME: QTableWidgetItem(""),
-                }
-                items[_REASON].setToolTip(flag.reason)
-                for column, item in items.items():
-                    self.table.setItem(row, column, item)
-            self.table.setSortingEnabled(True)
-            self.table.resizeRowsToContents()
+            self.threshold.setSuffix(f" {unit}" if unit and unit != "z" else "")
+            self.threshold.setValue(value)
         finally:
-            self._filling = False
-        self._update_open_label()
-        self.refresh_outcomes()
+            self.threshold.blockSignals(False)
 
-    def _row_of_flag(self) -> dict[int, int]:
-        """Table row of each flag index (rows can be sorted)."""
-        return {
-            self.table.item(row, _SCORE).data(_FLAG_INDEX_ROLE): row
-            for row in range(self.table.rowCount())
-        }
+    def _sync_threshold(self) -> None:
+        """The threshold changed in the session (e.g. a histogram line was dragged)."""
+        value = self.session.thresholds[self.review_by.currentData()]
+        if self.threshold.value() != value:
+            self._threshold_timer.stop()
+            self._set_threshold_box(value)
+            self.update_review_list(keep_progress=True)
+            self._update_current()
 
-    def refresh_outcomes(self) -> None:
-        """Show each flag's outcome, read from the qc_outcome column of the tracks."""
-        tracks = self._run_tracks
-        if tracks is None or not self.flags:
-            return
-        outcomes = flag_outcomes(tracks, self.flags)
-        # sorting off while writing, or changing a cell in the sorted column moves
-        # the rows that the next writes go to
-        sorting = self.table.isSortingEnabled()
-        self.table.setSortingEnabled(False)
-        rows = self._row_of_flag()
-        self._filling = True
-        try:
-            for index, outcome in enumerate(outcomes):
-                item = self.table.item(rows[index], _OUTCOME)
-                if item.text() != outcome:
-                    item.setText(outcome)
-        finally:
-            self._filling = False
-            self.table.setSortingEnabled(sorting)
+    def _on_review_by_changed(self) -> None:
+        self._threshold_timer.stop()
+        self._set_threshold_box(self.session.thresholds[self.review_by.currentData()])
+        self.update_review_list()
+        if self._selected_row() is None:
+            self._select_quietly(self._next_open_row(-1, forward=True))
+        self._update_current()
 
-    def flag_at_row(self, row: int) -> Flag:
-        """The flag shown in a table row (rows can be sorted)."""
-        return self.flags[self.table.item(row, _SCORE).data(_FLAG_INDEX_ROLE)]
+    def _on_threshold_edited(self) -> None:
+        """List by the threshold in the box (shortly after it changed, or when
+        editing is finished)."""
+        self._threshold_timer.stop()
+        key = self.review_by.currentData()
+        before = self.session.thresholds[key]
+        # the session tells the settings tab; _sync_threshold then finds the box
+        # already showing the value
+        self.session.set_threshold(key, self.threshold.value())
+        if self.session.thresholds[key] == before:
+            return  # unchanged: the list is up to date
+        self.update_review_list(keep_progress=True)
+        self._update_current()
 
-    def outcome_at_row(self, row: int) -> str:
-        return self.table.item(row, _OUTCOME).text()
+    # ---------------------------------------------------------------- list
 
-    def _selected_index(self) -> int | None:
-        rows = self.table.selectionModel().selectedRows()
-        if not rows:
-            return None
-        return self.table.item(rows[0].row(), _SCORE).data(_FLAG_INDEX_ROLE)
-
-    def _on_row_selected(self) -> None:
-        if self._filling:
-            return
-        index = self._selected_index()
-        if index != self._open_flag:
-            self._close_flag(done=False)
-        if index is None:
-            return
-        self._open_flag = index
-        self._update_open_label()
-        self.show_flag(self.flags[index])
-
-    def show_flag(self, flag: Flag) -> None:
-        """Select the flag's nodes that still exist and centre the view on it."""
-        tracks = self.tracks_viewer.tracks
-        if tracks is None or tracks is not self._run_tracks:
-            return
-        graph = tracks.graph_solution
-        nodes = [node for node in flag.nodes if graph.has_node(node)]
-        if not nodes:
-            self.status.setText("The nodes of this flag have been deleted.")
-            return
-        self.tracks_viewer.selected_nodes.add_list(nodes, append=False)
-        focus = flag.focus_node if graph.has_node(flag.focus_node) else nodes[0]
-        self.tracks_viewer.center_on_node(focus)
-
-    def _close_flag(self, done: bool) -> None:
-        """Close the open flag.
+    def update_review_list(self, keep_progress: bool = False) -> None:
+        """Rebuild the list from the scores (no new scoring needed).
 
         Args:
-            done: The user pressed Done: a flag without net changes is accepted. When
-                False (the user went to another flag), it stays undecided.
+            keep_progress: Keep the items already reviewed or changed (so that what
+                is done stays visible), and keep the selected item selected without
+                moving the view.
         """
-        index = self._open_flag
-        self._open_flag = None
-        self._update_open_label()
-        tracks = self._run_tracks
-        if index is None or tracks is None or index >= len(self.flags):
+        snapshot, scores = self.session.snapshot, self.session.scores
+        if snapshot is None or scores is None:
+            self.model.set_items([])
+            self._update_current()
             return
-        self._update_auto_labels()  # changes still waiting to be written
-        if done and index not in self._corrected:
-            written = accept_flag(tracks, self.flags[index])
-            # a later change to the flag may still turn "accepted" into "corrected"
-            self._auto.overridable.update(written)
-        self.refresh_outcomes()
+        items = review_items(
+            snapshot, scores, self.review_by.currentData(), self.threshold.value()
+        )
+        selected_links: set = set()
+        if keep_progress:
+            row = self._selected_row()
+            if row is not None:
+                selected_links = set(self.model.items[row].links)
+            done = [
+                item
+                for item, status in zip(
+                    self.model.items, self.model.status, strict=True
+                )
+                if status
+            ]
+            # a done item stays; a new item only about links of a done item is left
+            # out, so that the done item keeps showing its status
+            done_links = {link for item in done for link in item.links}
+            items = [item for item in items if not set(item.links) <= done_links]
+            listed = {link for item in items for link in item.links}
+            items += [item for item in done if not listed & set(item.links)]
+        self.model.set_items(items)
+        self.refresh_status()
+        if selected_links:
+            for row, item in enumerate(self.model.items):
+                if selected_links & set(item.links):
+                    self._select_quietly(row)
+                    break
+        if self._selected_row() is None:
+            # always show the next thing to fix, without moving the view: also when
+            # the item shown is no longer listed (threshold, live update)
+            self._select_quietly(self._next_open_row(-1, forward=True))
 
-    def go_to_next(self, forward: bool = True) -> None:
-        """Select the next (or previous) row without an outcome, wrapping around."""
-        n = self.table.rowCount()
-        if n == 0:
+    def refresh_status(self) -> None:
+        """Status of each item from the graph: "link changed" if one of its links no
+        longer exists, "reviewed" if all are reviewed, else "".
+
+        Only the items' target nodes are looked up, so this stays fast on big graphs.
+        """
+        self._status_pending = False
+        tracks = self.session.run_tracks
+        items = self.model.items
+        if tracks is None or not items:
+            self._update_current()
             return
+        targets = sorted({t for item in items for t in item.targets})
+        parents = parents_of(tracks, targets)
+        alive = list(parents)
+        reviewed = dict(zip(alive, node_values(tracks, alive, REVIEWED), strict=True))
+        result = []
+        for item in items:
+            # the item's own links, not the targets' original parents: after a
+            # re-scoring an item can be about a link the user made
+            if any(parents.get(t) != s for s, t in item.links):
+                result.append(CHANGED_STATUS)
+            elif all(reviewed.get(t) for t in item.targets):
+                result.append(REVIEWED_STATUS)
+            else:
+                result.append("")
+        self.model.set_status(result)
+        self._update_current()
+
+    def _selected_row(self) -> int | None:
         rows = self.table.selectionModel().selectedRows()
-        current = rows[0].row() if rows else (-1 if forward else n)
+        return rows[0].row() if rows else None
+
+    def item_at(self, row: int) -> ReviewItem:
+        """The item shown in a row (rows are kept sorted by the model)."""
+        return self.model.items[row]
+
+    def status_at(self, row: int) -> str:
+        return self.model.status[row]
+
+    def _select_quietly(self, row: int | None) -> None:
+        """Select a row without showing it (the view does not move)."""
+        if row is None:
+            return
+        self._quiet_selection = True
+        try:
+            self.table.selectRow(row)
+        finally:
+            self._quiet_selection = False
+        self._update_current()
+
+    def _on_row_selected(self, *_args) -> None:
+        self._update_current()
+        if self._quiet_selection:
+            return
+        row = self._selected_row()
+        if row is not None:
+            self.show_item(self.model.items[row])
+
+    def eventFilter(self, obj, event) -> bool:
+        """Remember which row was selected when the mouse is pressed on the list."""
+        if event.type() == QEvent.MouseButtonPress and obj is self.table.viewport():
+            self._row_at_press = self._selected_row()
+        return super().eventFilter(obj, event)
+
+    def _on_row_clicked(self, index) -> None:
+        # a click that changed the selection was shown by _on_row_selected already;
+        # a click on the row that was selected before shows it again
+        if index.row() == self._row_at_press:
+            self.show_item(self.model.items[index.row()])
+
+    def show_item(self, item: ReviewItem) -> None:
+        """Select the item's nodes that still exist and centre the view on it."""
+        tracks = self.tracks_viewer.tracks
+        if tracks is None or tracks is not self.session.run_tracks:
+            return
+        nodes = existing_nodes(tracks, item.nodes)
+        if not nodes:
+            self.status.setText("The nodes of this item have been deleted.")
+            return
+        self.tracks_viewer.selected_nodes.add_list(nodes, append=False)
+        focus = next((t for t in item.targets if t in nodes), nodes[0])
+        self.tracks_viewer.center_on_node(focus)
+
+    def show_current(self) -> None:
+        """Show the item in the 'Next to fix' panel (or the first open one)."""
+        row = self._selected_row()
+        if row is None:
+            self.go_to_next(forward=True)
+        else:
+            self.show_item(self.model.items[row])
+
+    def _next_open_row(self, current: int, forward: bool) -> int | None:
+        n = self.model.rowCount()
         step = 1 if forward else -1
         for k in range(1, n + 1):
             row = (current + step * k) % n
-            if not self.outcome_at_row(row):
-                self.table.selectRow(row)
-                return
-        self.status.setText("All flags have an outcome.")
+            if not self.status_at(row):
+                return row
+        return None
 
-    def done_and_next(self) -> None:
-        """Close the open flag (corrected or accepted) and go to the next one."""
-        self._close_flag(done=True)
+    def go_to_next(self, forward: bool = True) -> None:
+        """Select and show the next (or previous) open item, wrapping around."""
+        n = self.model.rowCount()
+        if n == 0:
+            return
+        current = self._selected_row()
+        if current is None:
+            current = -1 if forward else n
+        row = self._next_open_row(current, forward)
+        if row is None:
+            self.status.setText("All items are reviewed or have a changed link.")
+            self._update_current()
+            return
+        if row == self._selected_row():
+            self.show_item(self.model.items[row])
+        else:
+            self.table.selectRow(row)
+
+    def links_correct_and_next(self) -> None:
+        """Mark the selected item's links as reviewed and go to the next item."""
+        row = self._selected_row()
+        tracks = self.session.run_tracks
+        if row is not None and tracks is not None:
+            item = self.model.items[row]
+            added = ensure_features(tracks)
+            written = set_nodes(tracks, item.targets, REVIEWED, True)
+            if added:
+                self.session.refresh_tables()
+            else:
+                self.session.patch_views(written, {REVIEWED: True})
+            self.refresh_status()
         self.go_to_next(forward=True)
 
-    def _update_open_label(self) -> None:
-        if self._open_flag is None:
-            self.open_label.setText("")
+    # ---------------------------------------------------------------- panel
+
+    def _link_values(self, link: tuple[int, int]) -> str:
+        """All scores of one link, as a line of text."""
+        scores = self.session.scores
+        index = None
+        if scores is not None:
+            # a few links per item: a vectorised search, no index over all links
+            edges = scores.edges
+            hits = np.flatnonzero((edges[:, 0] == link[0]) & (edges[:, 1] == link[1]))
+            index = int(hits[0]) if len(hits) else None
+        if scores is None or index is None:
+            return f"{link[0]}→{link[1]}: not scored"
+        v = {key: float(values[index]) for key, values in scores.values.items()}
+
+        def fmt(x: float, digits: int = 1) -> str:
+            return "–" if np.isnan(x) else f"{x:.{digits}f}"
+
+        size = v[SIZE_RATIO]
+        size_text = (
+            "–"
+            if np.isnan(size)
+            else f"×{2.0**size:.2f} (log2 {abs(size):.2f}, z {fmt(v[SIZE_Z])})"
+        )
+        return (
+            f"{link[0]}→{link[1]}: step {fmt(v[STEP])} µm/frame "
+            f"(z {fmt(v[STEP_Z])}), size {size_text}, swap {fmt(v[SWAP], 2)}"
+        )
+
+    def _update_current(self) -> None:
+        """Show the selected item, and where the user is, in the panel."""
+        n = self.model.rowCount()
+        has_scores = self.session.scores is not None
+        n_open = sum(1 for status in self.model.status if not status)
+        row = self._selected_row()
+        for button in (self.previous_button, self.skip_button, self.show_button):
+            button.setEnabled(n > 0)
+        self.correct_button.setEnabled(row is not None)
+        if not has_scores:
+            self.position_label.setText("Score the links to start.")
+            self.item_label.setText("")
             return
-        changes = self._corrected.get(self._open_flag, [])
-        self.open_label.setText(
-            f"Flag open, changed: {', '.join(changes)}. It is saved as 'corrected'."
-            if changes
-            else "Flag open, no changes: 'Done && next' saves it as 'accepted'."
+        if n == 0:
+            self.position_label.setText(
+                "Nothing at or above this threshold. Lower it, or list by another "
+                "score."
+            )
+            self.item_label.setText("")
+            return
+        if row is None:
+            self.position_label.setText(f"{n_open} of {n} items open.")
+            self.item_label.setText("")
+            return
+        item = self.model.items[row]
+        info = SCORE_INFO.get(item.feature)
+        status = self.model.status[row] or "open"
+        tracks = " & ".join(str(t) for t in item.track_ids)
+        t0, t1 = item.time_range
+        self.position_label.setText(f"Item {row + 1} of {n} ({n_open} open) — {status}")
+        lines = "<br>".join(html.escape(self._link_values(link)) for link in item.links)
+        label = html.escape(info.label if info else item.feature)
+        self.item_label.setText(
+            f"<b>{label}: {item.score:.2f}</b><br>"
+            f"Track{'s' if len(item.track_ids) > 1 else ''} {html.escape(tracks)}, "
+            f"frames {t0}–{t1}<br>{lines}"
         )
 
     # ---------------------------------------------------------------- selection
 
-    def _selected_nodes(self) -> list[int]:
+    def _on_live_toggled(self, on: bool) -> None:
+        self.session.live = on
+        if on:
+            # catch up with edits made while live updates were off
+            self.session.schedule_rescore()
+
+    def toggle_selection(self, key: str) -> None:
+        """Set a bool qc_* column on the selected nodes, or clear it if all have it."""
         tracks = self.tracks_viewer.tracks
         if tracks is None:
-            return []
-        return existing_nodes(tracks, self.tracks_viewer.selected_nodes.as_list)
-
-    def _forget_auto(self, nodes) -> None:
-        """A person decided on these nodes: never change them automatically."""
-        for node in nodes:
-            self._auto.written.pop(node, None)
-            self._auto.before.pop(node, None)
-            self._auto.overridable.discard(node)
-
-    def mark_selection(self, outcome: str) -> None:
-        """Set qc_outcome on the selected nodes."""
-        tracks = self.tracks_viewer.tracks
-        nodes = self._selected_nodes()
-        if tracks is None or not nodes:
+            self.status.setText("Load tracks first.")
+            return
+        nodes = existing_nodes(tracks, self.tracks_viewer.selected_nodes.as_list)
+        if not nodes:
             self.status.setText("Select nodes first.")
             return
-        self._forget_auto(nodes)
-        write_outcome(tracks, nodes, outcome, note="marked by hand")
-        self.status.setText(f"{len(nodes)} nodes marked as {outcome}.")
-
-    def toggle_interesting(self) -> None:
-        """Mark the selected nodes as interesting, or unmark them if all are."""
-        tracks = self.tracks_viewer.tracks
-        nodes = self._selected_nodes()
-        if tracks is None or not nodes:
-            self.status.setText("Select nodes first.")
-            return
-        ensure_qc_features(tracks)
-        value = not all(bool(v) for v in tracks.get_nodes_attr(nodes, QC_INTERESTING))
-        set_interesting(tracks, nodes, value)
+        added = ensure_features(tracks)
+        value = not all(bool(v) for v in node_values(tracks, nodes, key))
+        written = set_nodes(tracks, nodes, key, value)
+        if added:
+            self.session.refresh_tables()
+        else:
+            self.session.patch_views(written, {key: value})
+        self.refresh_status()
         self.status.setText(
-            f"{len(nodes)} nodes {'marked' if value else 'unmarked'} as interesting."
+            f"{len(written)} node(s) {'marked' if value else 'unmarked'} as "
+            f"{MARK_NAMES.get(key, key)}."
         )
-
-    # ---------------------------------------------------------------- recording
-
-    def _on_action_applied(self, action) -> None:
-        """Note edits: they make flags out of date, and are recorded as outcomes."""
-        tracks = self._followed_tracks
-        if tracks is None or not is_structural(tracks, action):
-            return
-        self._changed_since_snapshot = True
-        if self._tracker is None or self.running or not self.record_edits.isChecked():
-            return
-        if self._tracker.apply(action, self._open_flag):
-            self._schedule_update()
-
-    def _schedule_update(self) -> None:
-        """Update the labels once the whole edit (or undo) is done, not halfway."""
-        if not self._update_pending:
-            self._update_pending = True
-            QTimer.singleShot(0, self._update_auto_labels)
-
-    def _update_auto_labels(self) -> None:
-        """Make the automatic outcomes match the net changes so far, in one write."""
-        self._update_pending = False
-        tracker, tracks = self._tracker, self._run_tracks
-        if tracker is None or tracks is None:
-            return
-        desired: dict[int, tuple[str, str]] = {}
-        corrected: dict[int, list[str]] = {}
-        for node, items in tracker.net_changes().items():
-            texts = [text for text, _ in items]
-            owners = {owner for _, owner in items if owner is not None}
-            owners |= set(self._flags_of_node.get(node, ()))
-            owners = {o for o in owners if o < len(self.flags)}
-            if owners:
-                names = sorted({self.flags[o].detector for o in owners})
-                desired[node] = (CORRECTED, f"{'/'.join(names)}: {', '.join(texts)}")
-                for owner in owners:
-                    corrected.setdefault(owner, [])
-                    corrected[owner] += [t for t in texts if t not in corrected[owner]]
-            else:
-                desired[node] = (MISSED, ", ".join(texts))
-        for owner in corrected:
-            flag = self.flags[owner]
-            for node in flag.anchor_nodes or (flag.focus_node,):
-                desired.setdefault(int(node), (CORRECTED, flag.detector))
-        self._corrected = corrected
-        apply_auto_labels(tracks, desired, self._auto)
-        self._update_open_label()
-        self.refresh_outcomes()
-
-    def _finish_recording(self) -> None:
-        """Write what is still pending and stop recording (new run, other tracks)."""
-        with contextlib.suppress(RuntimeError):
-            self._close_flag(done=False)
-            self._update_auto_labels()
-        self._tracker = None
 
     # ---------------------------------------------------------------- tracks
 
-    def _show_out_of_date(self) -> None:
-        self.status.setText(
-            f"{len(self.flags)} flags. The tracks have changed since the run started, "
-            "so some flags may be out of date. Run again to refresh them."
-        )
-
     def _on_tracks_updated(self, *_args) -> None:
-        self._update_units()
-        if self._run_tracks is None:
+        if self._closed or self.session.run_tracks is None:
             return
-        if self.tracks_viewer.tracks is not self._run_tracks:
-            if not self.running:
-                # the pending labels go to the tracks they belong to
-                self._finish_recording()
-                self._set_flags([])
-                self._drop_run()
-                self.status.setText("Other tracks are shown. Run again to check them.")
-            # a running check notices this itself when it returns
-            return
-        if not self.running:
-            self.refresh_outcomes()
-            if self.flags and self._changed_since_snapshot:
-                self._show_out_of_date()
+        if not self._status_pending:
+            # once per burst of updates, after the edit is done
+            self._status_pending = True
+            QTimer.singleShot(0, self._refresh_status_later)
 
-    def _follow(self, tracks) -> None:
-        """Listen to the actions applied to these tracks (None: to no tracks)."""
-        if self._followed_tracks is tracks:
-            return
-        if self._followed_tracks is not None:
-            with contextlib.suppress(ValueError, KeyError, RuntimeError):
-                self._followed_tracks.action_applied.disconnect(self._on_action_applied)
-        self._followed_tracks = tracks
-        if tracks is not None:
-            tracks.action_applied.connect(self._on_action_applied)
+    def _refresh_status_later(self) -> None:
+        if not self._closed:
+            with contextlib.suppress(RuntimeError):  # the widget is being deleted
+                self.refresh_status()
 
     def cleanup(self) -> None:
-        """Write pending outcomes, stop a running check and stop following the
-        TracksViewer, which outlives this widget. Called by MenuManager when the dock
-        is destroyed.
-        """
-        self._finish_recording()
-        self._stop_event.set()
-        if self._worker is not None:
-            for signal, slot in (
-                (self._worker.returned, self._on_returned),
-                (self._worker.errored, self._on_errored),
-                (self._worker.finished, self._on_finished),
-            ):
-                with contextlib.suppress(TypeError, RuntimeError):
-                    signal.disconnect(slot)
-        with contextlib.suppress(TypeError, RuntimeError):
-            self._relay.progress.disconnect(self._on_progress)
+        """Stop listening to the session and the TracksViewer, which outlive this
+        widget. Called by MenuManager when the dock is destroyed."""
+        self._closed = True
+        with contextlib.suppress(RuntimeError):
+            self._threshold_timer.stop()
+        session = self.session
+        for signal, slot in (
+            (session.progress, self._on_progress),
+            (session.message, self.status.setText),
+            (session.running_changed, self._on_running_changed),
+            (session.scores_changed, self._on_scores_changed),
+            (session.thresholds_changed, self._sync_threshold),
+        ):
+            with contextlib.suppress(TypeError, RuntimeError):
+                signal.disconnect(slot)
         with contextlib.suppress(ValueError, KeyError, RuntimeError):
             self.tracks_viewer.tracks_updated.disconnect(self._on_tracks_updated)
-        self._follow(None)

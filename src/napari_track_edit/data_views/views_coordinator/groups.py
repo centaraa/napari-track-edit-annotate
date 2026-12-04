@@ -32,7 +32,7 @@ from napari_track_edit.data_views.views.tree_view.tree_widget_utils import (
     extract_lineage_tree,
 )
 from napari_track_edit.import_export.menus.export_dialog import ExportDialog
-from napari_track_edit.proofreading.annotations import QC_FEATURES
+from napari_track_edit.proofreading.storage import QC_FEATURES
 
 
 class CollectionButton(QWidget):

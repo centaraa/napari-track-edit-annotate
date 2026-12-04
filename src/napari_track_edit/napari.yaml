@@ -42,6 +42,9 @@ contributions:
     - id: napari-track-edit.proofreading
       python_name: napari_track_edit.application_menus.main_app:Proofreading_LauncherWidget
       title: "Open Proofreading menu"
+    - id: napari-track-edit.proofreading_settings
+      python_name: napari_track_edit.application_menus.main_app:ProofreadingSettings_LauncherWidget
+      title: "Open Proofreading settings menu"
     - id: napari-track-edit.lineage_view
       python_name: napari_track_edit.application_menus.main_app:LineageView_LauncherWidget
       title: "Open Lineage View menu"
@@ -79,6 +82,8 @@ contributions:
       display_name: Widget - Table
     - command: napari-track-edit.proofreading
       display_name: Widget - Proofreading
+    - command: napari-track-edit.proofreading_settings
+      display_name: Widget - Proofreading settings
     - command: napari-track-edit.lineage_view
       display_name: Widget - Lineage View
   sample_data:

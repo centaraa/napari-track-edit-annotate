@@ -10,7 +10,27 @@ from funtracks.data_model import Tracks
 from funtracks.utils.tracksdata_utils import create_empty_graph
 
 from napari_track_edit.proofreading import TracksSnapshot
-from napari_track_edit.proofreading.snapshot import node_diameters
+from napari_track_edit.proofreading.snapshot import (
+    diameters_from_sizes,
+    node_diameters,
+    node_sizes,
+)
+
+
+def _rows(snapshot: TracksSnapshot) -> dict[int, int]:
+    """Row of each node id."""
+    return {int(node): row for row, node in enumerate(snapshot.node_ids)}
+
+
+def _tracklets(snapshot: TracksSnapshot) -> dict[int, np.ndarray]:
+    """Rows of each tracklet, sorted by time."""
+    order = np.lexsort((snapshot.times, snapshot.track_ids))
+    splits = np.flatnonzero(np.diff(snapshot.track_ids[order])) + 1
+    return {
+        int(snapshot.track_ids[rows[0]]): rows
+        for rows in np.split(order, splits)
+        if len(rows) > 0
+    }
 
 
 def _check_against_tracks(snapshot: TracksSnapshot, tracks: Tracks) -> None:
@@ -21,14 +41,14 @@ def _check_against_tracks(snapshot: TracksSnapshot, tracks: Tracks) -> None:
     )
     for row, node in enumerate(snapshot.node_ids):
         node = int(node)
-        assert snapshot.row_of[node] == row
+        assert _rows(snapshot)[node] == row
         assert snapshot.times[row] == tracks.get_time(node)
         assert snapshot.track_ids[row] == tracks.get_track_id(node)
     assert snapshot.has_scale == (tracks.scale is not None)
 
 
 def _check_tracklets(snapshot: TracksSnapshot) -> None:
-    tracklets = snapshot.tracklets()
+    tracklets = _tracklets(snapshot)
     all_rows = np.concatenate(list(tracklets.values()))
     assert sorted(all_rows.tolist()) == list(range(len(snapshot.node_ids)))
     for track_id, rows in tracklets.items():
@@ -41,7 +61,7 @@ def test_from_tracks_2d(solution_tracks_2d):
     snapshot = TracksSnapshot.from_tracks(tracks)
 
     assert len(snapshot.node_ids) == 6
-    assert snapshot.ndim_space == 2
+    assert snapshot.positions.shape[1] == 2
     assert snapshot.positions.shape == (6, 2)
     assert sorted(map(tuple, snapshot.edges.tolist())) == [
         (1, 2),
@@ -52,7 +72,7 @@ def test_from_tracks_2d(solution_tracks_2d):
     _check_against_tracks(snapshot, tracks)
     _check_tracklets(snapshot)
 
-    row = snapshot.row_of
+    row = _rows(snapshot)
     # node 1 divides into 2 and 3; 3 -> 4 -> 5 is one tracklet; 6 is on its own
     assert snapshot.n_children[row[1]] == 2
     assert snapshot.parent_row[row[2]] == row[1]
@@ -61,7 +81,7 @@ def test_from_tracks_2d(solution_tracks_2d):
     assert snapshot.parent_row[row[6]] == -1
     assert snapshot.n_children[row[5]] == 0
 
-    tracklets = snapshot.tracklets()
+    tracklets = _tracklets(snapshot)
     assert len(tracklets) == 4
     track_3 = snapshot.track_ids[row[3]]
     np.testing.assert_array_equal(snapshot.node_ids[tracklets[int(track_3)]], [3, 4, 5])
@@ -77,12 +97,12 @@ def test_from_tracks_3d_with_division(solution_tracks_3d_with_division):
     snapshot = TracksSnapshot.from_tracks(tracks)
 
     assert len(snapshot.node_ids) == 4
-    assert snapshot.ndim_space == 3
+    assert snapshot.positions.shape[1] == 3
     assert snapshot.positions.shape == (4, 3)
     _check_against_tracks(snapshot, tracks)
     _check_tracklets(snapshot)
 
-    row = snapshot.row_of
+    row = _rows(snapshot)
     # 1 -> 2, and 2 divides into 3 and 4
     assert snapshot.parent_row[row[1]] == -1
     assert snapshot.parent_row[row[2]] == row[1]
@@ -93,7 +113,7 @@ def test_from_tracks_3d_with_division(solution_tracks_3d_with_division):
     ]
 
     # mother and daughters are three tracklets; 1 and 2 share one
-    tracklets = snapshot.tracklets()
+    tracklets = _tracklets(snapshot)
     assert len(tracklets) == 3
     track_1 = int(snapshot.track_ids[row[1]])
     np.testing.assert_array_equal(snapshot.node_ids[tracklets[track_1]], [1, 2])
@@ -118,7 +138,7 @@ def test_tracklets_sorted_by_time_when_rows_unsorted():
         track_ids=[1, 1, 1, 2, 2],
         edges=[(11, 12), (12, 10), (14, 13)],
     )
-    tracklets = snapshot.tracklets()
+    tracklets = _tracklets(snapshot)
     np.testing.assert_array_equal(snapshot.node_ids[tracklets[1]], [11, 12, 10])
     np.testing.assert_array_equal(snapshot.node_ids[tracklets[2]], [14, 13])
     frames = snapshot.frames()
@@ -390,3 +410,312 @@ def test_empty_tracks_default_diameter():
     tracks = Tracks(graph=graph, ndim=3, time_attr="t")
     snapshot = TracksSnapshot.from_tracks(tracks, default_diameter=6.0)
     assert snapshot.diameter_at(0) == pytest.approx(6.0)
+
+
+# ---------------------------------------------------------------------- sizes
+
+
+def test_node_sizes_from_num_pixels(solution_tracks_2d):
+    tracks = solution_tracks_2d
+    _set_size(tracks, "num_pixels", {1: 100.0, 2: 0.0, 3: None, 4: -5.0, 5: 400.0})
+
+    sizes = node_sizes(tracks, [1, 2, 3, 4, 5], (0.5, 2.0))
+
+    # a voxel count times the voxel area; 0, None and negative sizes are unknown
+    assert sizes[0] == pytest.approx(100.0)
+    assert np.all(np.isnan(sizes[1:4]))
+    assert sizes[4] == pytest.approx(400.0)
+
+
+def test_node_sizes_3d_volume(solution_tracks_3d):
+    tracks = solution_tracks_3d
+    _set_size(tracks, "num_pixels", {1: 50.0, 2: 10.0})
+    assert node_sizes(tracks, [1, 2], (2.0, 1.0, 0.5)) == pytest.approx([50.0, 10.0])
+    assert node_sizes(tracks, [2], (2.0, 3.0, 0.5)) == pytest.approx([30.0])
+
+
+@pytest.mark.parametrize("scale", [None, [1.0, 2.0, 2.0]])
+def test_node_sizes_from_area(graph_2d, scale):
+    tracks = Tracks(graph=graph_2d, ndim=3, time_attr="t", scale=scale)
+    _set_size(tracks, "area", {1: 40.0})
+    # physical already with a scale, a pixel count without
+    expected = 40.0 if scale is not None else 40.0 * 0.25
+    assert node_sizes(tracks, [1], (0.5, 0.5)) == pytest.approx([expected])
+
+
+def test_node_sizes_without_size_feature(solution_tracks_2d_without_segmentation):
+    assert node_sizes(solution_tracks_2d_without_segmentation, [1], (1.0, 1.0)) is None
+
+
+def test_diameters_from_sizes():
+    sizes = np.array([math.pi, 100.0, np.nan])
+    # a circle of area pi has diameter 2, a sphere of volume pi / 6 diameter 1
+    assert diameters_from_sizes(sizes, 2)[:2] == pytest.approx([2.0, _circle(100.0)])
+    assert np.isnan(diameters_from_sizes(sizes, 2)[2])
+    assert diameters_from_sizes(np.array([math.pi / 6, 100.0]), 3) == pytest.approx(
+        [1.0, _sphere(100.0)]
+    )
+
+
+def test_from_arrays_sizes():
+    snapshot = TracksSnapshot.from_arrays(
+        [1, 2], [0, 1], [[0.0, 0.0]] * 2, [1, 1], [(1, 2)], sizes=[10, 20]
+    )
+    assert snapshot.sizes.dtype == np.float64
+    assert snapshot.sizes.tolist() == [10.0, 20.0]
+    # sizes alone don't give diameters
+    assert snapshot.diameters is None
+    assert TracksSnapshot.from_arrays([1], [0], [[0.0, 0.0]], [1]).sizes is None
+
+
+@pytest.mark.parametrize("per_frame", [True, False])
+def test_from_tracks_sizes(solution_tracks_2d, per_frame):
+    tracks = solution_tracks_2d
+    nodes = [int(n) for n in tracks.graph_solution.node_ids()]
+    _set_size(tracks, "num_pixels", {n: 10.0 * n for n in nodes})
+
+    snapshot = TracksSnapshot.from_tracks(
+        tracks, voxel_size=(0.5, 0.5), diameter_per_frame=per_frame
+    )
+
+    # the sizes are there with or without diameters per frame, in the same rows
+    expected = [10.0 * int(n) * 0.25 for n in snapshot.node_ids]
+    assert snapshot.sizes == pytest.approx(expected)
+    if per_frame:
+        assert snapshot.diameters == pytest.approx(
+            diameters_from_sizes(snapshot.sizes, 2)
+        )
+    else:
+        assert snapshot.diameters is None
+
+
+def test_from_tracks_without_sizes(solution_tracks_2d_without_segmentation):
+    snapshot = TracksSnapshot.from_tracks(solution_tracks_2d_without_segmentation)
+    assert snapshot.sizes is None
+    assert snapshot.diameters is None
+
+
+def test_frame_diameters_with_unsorted_times():
+    # nodes given out of time order, several per frame, some unknown
+    nan = float("nan")
+    snapshot = TracksSnapshot.from_arrays(
+        node_ids=[1, 2, 3, 4, 5, 6, 7],
+        times=[4, 0, 2, 0, 4, 2, 7],
+        positions=np.zeros((7, 2)),
+        track_ids=[1, 2, 3, 4, 5, 6, 7],
+        diameters=[40.0, 10.0, 20.0, 12.0, nan, 30.0, 5.0],
+        diameter_window=1,
+    )
+    # frame 0: 10, 12; frame 2: 20, 30; frame 4: 40; frame 7: 5
+    assert snapshot.frame_diameters == pytest.approx(
+        {0: 11.0, 2: 25.0, 4: 40.0, 7: 5.0}
+    )
+    snapshot = TracksSnapshot.from_arrays(
+        node_ids=[1, 2, 3, 4, 5, 6, 7],
+        times=[4, 0, 2, 0, 4, 2, 7],
+        positions=np.zeros((7, 2)),
+        track_ids=[1, 2, 3, 4, 5, 6, 7],
+        diameters=[40.0, 10.0, 20.0, 12.0, nan, 30.0, 5.0],
+        diameter_window=2,
+    )
+    # frame 2 sees frames 0-4: 10, 12, 20, 30, 40; frame 7 sees frame 7 only
+    assert snapshot.diameter_at(2) == pytest.approx(20.0)
+    assert snapshot.diameter_at(0) == pytest.approx(16.0)
+    assert snapshot.diameter_at(7) == pytest.approx(5.0)
+
+
+def test_diameters_at_matches_diameter_at():
+    snapshot = TracksSnapshot.from_arrays(
+        [1, 2, 3],
+        [0, 2, 5],
+        np.zeros((3, 2)),
+        [1, 1, 1],
+        diameters=[4.0, 6.0, 8.0],
+        default_diameter=3.0,
+        diameter_window=0,
+    )
+    times = np.array([5, 0, 1, 2, 7])
+    np.testing.assert_allclose(
+        snapshot.diameters_at(times), [snapshot.diameter_at(t) for t in times]
+    )
+    plain = TracksSnapshot.from_arrays([1], [0], [[0.0, 0.0]], [1], default_diameter=2)
+    np.testing.assert_allclose(plain.diameters_at(np.array([0, 3])), [2.0, 2.0])
+
+
+# -------------------------------------------------------- positions already in µm
+
+
+def test_positions_in_world_not_scaled_again(solution_tracks_2d):
+    """Regression (double scaling): positions already in world units are not
+    multiplied by the voxel size, which still converts the node sizes."""
+    tracks = solution_tracks_2d
+    _set_size(tracks, "num_pixels", dict.fromkeys(tracks.graph_solution.node_ids(), 4))
+    snapshot = TracksSnapshot.from_tracks(
+        tracks, voxel_size=(0.5, 2.0), positions_in_world=True
+    )
+    pixels = np.asarray(tracks.get_positions(snapshot.node_ids.tolist()))
+    np.testing.assert_allclose(snapshot.positions, pixels)
+    assert snapshot.has_scale
+    np.testing.assert_allclose(snapshot.sizes, 4 * 0.5 * 2.0)
+    # without a voxel size, they are taken as they are, too
+    plain = TracksSnapshot.from_tracks(tracks, positions_in_world=True)
+    np.testing.assert_allclose(plain.positions, pixels)
+    assert plain.has_scale
+
+
+def _geff_with_axes_scale(tracks: Tracks, path, scale, legacy=False):
+    """Export tracks to a geff and give its space axes a scale."""
+    import json
+
+    from funtracks.import_export import export_to_geff
+
+    export_to_geff(tracks, path, overwrite=True, save_segmentation=False)
+    store = path / "tracks.geff" if (path / "tracks.geff").exists() else path
+    attrs_file = store / ".zattrs"
+    if not attrs_file.exists():
+        attrs_file = store / "zarr.json"
+    attrs = json.loads(attrs_file.read_text())
+    geff = attrs["geff"] if "geff" in attrs else attrs["attributes"]["geff"]
+    space = [ax for ax in geff["axes"] if ax["type"] == "space"]
+    for ax, value in zip(space, scale or [None] * len(space), strict=True):
+        if value is not None:
+            ax["scale"] = value
+    if legacy:
+        geff.setdefault("extra", {}).setdefault("funtracks", {}).pop("version", None)
+    attrs_file.write_text(json.dumps(attrs))
+    return store
+
+
+def test_geff_axes_scale_recorded(solution_tracks_2d, tmp_path):
+    """A geff whose axes declare a scale: funtracks scales the positions on import
+    but the tracks get no scale; the scale is recorded with the tracks."""
+    from funtracks.import_export import import_from_geff
+
+    from napari_track_edit.proofreading.snapshot import (
+        geff_axes_scale,
+        positions_axes_scale,
+        record_geff_axes_scale,
+    )
+
+    plain_store = _geff_with_axes_scale(solution_tracks_2d, tmp_path / "a", [])
+    assert geff_axes_scale(plain_store) is None
+    store = _geff_with_axes_scale(solution_tracks_2d, tmp_path / "b", [2.0, 0.5])
+    assert geff_axes_scale(store) == (2.0, 0.5)
+
+    plain = import_from_geff(plain_store)
+    loaded = import_from_geff(store)
+    assert loaded.scale is None  # funtracks keeps no record of the axes scale
+    node = int(loaded.graph_solution.node_ids()[0])
+    np.testing.assert_allclose(
+        loaded.get_positions([node]), np.asarray(plain.get_positions([node])) * [2, 0.5]
+    )
+    assert positions_axes_scale(loaded) is None
+    record_geff_axes_scale(loaded, store)
+    assert positions_axes_scale(loaded) == (2.0, 0.5)
+    record_geff_axes_scale(plain, plain_store)
+    assert positions_axes_scale(plain) is None
+    # not a geff: nothing
+    assert geff_axes_scale(tmp_path / "nothing") is None
+    record_geff_axes_scale(plain, None)
+    assert positions_axes_scale(plain) is None
+
+
+def test_legacy_funtracks_geff_axes_scale_not_recorded(solution_tracks_2d, tmp_path):
+    """Old funtracks wrote the segmentation scale on the axes and did not scale the
+    positions on import (the scale becomes Tracks.scale)."""
+    from napari_track_edit.proofreading.snapshot import geff_axes_scale
+
+    store = _geff_with_axes_scale(
+        solution_tracks_2d, tmp_path / "c", [2.0, 0.5], legacy=True
+    )
+    assert geff_axes_scale(store) is None
+
+
+# ------------------------------------------------------------ gaps and boundaries
+
+
+def test_positions_axes_scale_of_objects_without_weak_references():
+    """Objects that cannot be weakly referenced have no recorded scale."""
+    from napari_track_edit.proofreading.snapshot import positions_axes_scale
+
+    assert positions_axes_scale(5) is None
+    assert positions_axes_scale("tracks") is None
+
+
+def test_geff_axes_scale_not_recorded_for_tracks_with_scale(graph_2d, tmp_path):
+    """Tracks with a scale have positions in world units anyway: nothing recorded."""
+    from funtracks.import_export import import_from_geff
+
+    from napari_track_edit.proofreading.snapshot import (
+        positions_axes_scale,
+        record_geff_axes_scale,
+    )
+
+    plain = Tracks(graph=graph_2d, ndim=3, time_attr="t")
+    store = _geff_with_axes_scale(plain, tmp_path / "s", [2.0, 0.5])
+    loaded = import_from_geff(store)
+    scaled = Tracks(graph=graph_2d, ndim=3, time_attr="t", scale=[1.0, 2.0, 0.5])
+    record_geff_axes_scale(scaled, store)
+    assert positions_axes_scale(scaled) is None
+    # the same store recorded for tracks without a scale
+    record_geff_axes_scale(loaded, store)
+    assert positions_axes_scale(loaded) == (2.0, 0.5)
+
+
+def test_geff_axes_scale_with_one_axis_declared(solution_tracks_2d, tmp_path):
+    """Axes without a scale count as 1.0 when another axis declares one."""
+    from napari_track_edit.proofreading.snapshot import geff_axes_scale
+
+    store = _geff_with_axes_scale(solution_tracks_2d, tmp_path / "o", [None, 0.5])
+    assert geff_axes_scale(store) == (1.0, 0.5)
+
+
+def test_geff_axes_scale_3d(solution_tracks_3d, tmp_path):
+    from funtracks.import_export import import_from_geff
+
+    from napari_track_edit.proofreading.snapshot import (
+        geff_axes_scale,
+        positions_axes_scale,
+        record_geff_axes_scale,
+    )
+
+    store = _geff_with_axes_scale(solution_tracks_3d, tmp_path / "d", [3.0, 2.0, 0.5])
+    assert geff_axes_scale(store) == (3.0, 2.0, 0.5)
+    loaded = import_from_geff(store)
+    assert loaded.scale is None
+    record_geff_axes_scale(loaded, store)
+    assert positions_axes_scale(loaded) == (3.0, 2.0, 0.5)
+
+
+def test_geff_axes_scale_of_other_dimension_not_recorded(
+    solution_tracks_2d, solution_tracks_3d, tmp_path
+):
+    """A 3D geff's axes scale does not fit 2D tracks: not recorded."""
+    from napari_track_edit.proofreading.snapshot import (
+        positions_axes_scale,
+        record_geff_axes_scale,
+    )
+
+    store = _geff_with_axes_scale(solution_tracks_3d, tmp_path / "d", [3.0, 2.0, 0.5])
+    tracks = solution_tracks_2d
+    assert tracks.scale is None
+    record_geff_axes_scale(tracks, store)
+    assert positions_axes_scale(tracks) is None
+
+
+def test_diameter_window_zero_uses_only_the_frame():
+    snapshot = _diameter_snapshot([10.0, 40.0, 10.0, 10.0], window=0)
+    assert snapshot.frame_diameters == {0: 10.0, 1: 40.0, 2: 10.0, 3: 10.0}
+
+
+def test_diameter_window_larger_than_the_movie_uses_all_frames():
+    snapshot = _diameter_snapshot([10.0, 40.0, 10.0, 20.0, 30.0], window=50)
+    assert set(snapshot.frame_diameters.values()) == {20.0}
+
+
+def test_diameters_at_unknown_and_empty_times():
+    snapshot = _diameter_snapshot([10.0, np.nan, 30.0], window=0, default=7.0)
+    np.testing.assert_allclose(
+        snapshot.diameters_at([0, 1, 2, 99, -1]), [10, 7, 30, 7, 7]
+    )
+    assert snapshot.diameters_at(np.zeros(0)).shape == (0,)

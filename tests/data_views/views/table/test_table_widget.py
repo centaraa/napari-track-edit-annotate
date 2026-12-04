@@ -545,3 +545,97 @@ def test_pipeline_text_feature_is_shown_read_only(colored_table_widget):
     index = model.index(0, col)
     assert model.data(index, Qt.DisplayRole) == "dividing"
     assert not model.flags(index) & Qt.ItemIsEditable
+
+
+# ------------------------------------------------------------ update_values
+
+
+@pytest.fixture
+def values_table(colored_table_widget):
+    """The Table with known columns: a float, an int, a bool and a text column."""
+    widget, _ = colored_table_widget
+    df = pd.DataFrame(
+        {
+            "node_id": [1, 2, 3, 4],
+            "score": [0.5, 1.5, 2.5, 3.5],
+            "count": [1, 2, 3, 4],
+            "flag": [False, False, True, False],
+            "note": ["a", "bb", "", "c"],
+        }
+    )
+    widget.set_data(df)
+    return widget
+
+
+def _display(widget, node: int, column: str):
+    model = widget._model
+    col = _column_index(model, column)
+    return model.data(model.index(widget._id_to_row[node], col), Qt.DisplayRole)
+
+
+def test_update_values_changes_cells(values_table, qtbot):
+    widget = values_table
+    model = widget._model
+    col = _column_index(model, "score")
+
+    with qtbot.waitSignal(model.dataChanged) as blocker:
+        assert widget.update_values("score", [3, 2], [7.25, 9.0]) is True
+
+    assert widget._table["score"].tolist() == [0.5, 9.0, 7.25, 3.5]
+    assert _display(widget, 3, "score") == model._format(7.25)
+    assert _display(widget, 2, "score") == "9"
+    # one signal for the rows changed, in that column only
+    top_left, bottom_right = blocker.args[:2]
+    assert (top_left.row(), top_left.column()) == (1, col)
+    assert (bottom_right.row(), bottom_right.column()) == (2, col)
+    # the other columns are untouched
+    assert widget._table["count"].tolist() == [1, 2, 3, 4]
+
+
+def test_update_values_keeps_dtype(values_table):
+    widget = values_table
+    assert widget.update_values("count", np.array([1]), np.array([10.0]))
+    assert widget._table["count"].dtype.kind == "i"
+    assert widget._table["count"].tolist() == [10, 2, 3, 4]
+    assert widget.update_values("flag", [1, 3], [True, False])
+    assert widget._table["flag"].tolist() == [True, False, False, False]
+    assert widget._table["flag"].dtype == bool
+    assert _display(widget, 1, "flag") == widget._model._format(True)
+
+
+def test_update_values_unknown_column(values_table, qtbot):
+    widget = values_table
+    with qtbot.assertNotEmitted(widget._model.dataChanged):
+        assert widget.update_values("no such column", [1], [1.0]) is False
+
+
+def test_update_values_skips_nodes_not_in_table(values_table, qtbot):
+    widget = values_table
+    with qtbot.assertNotEmitted(widget._model.dataChanged):
+        assert widget.update_values("score", [99, 100], [1.0, 2.0]) is True
+        assert widget.update_values("score", [], []) is True
+    assert widget.update_values("score", [99, 4], [1.0, 2.0]) is True
+    assert widget._table["score"].tolist() == [0.5, 1.5, 2.5, 2.0]
+
+
+@pytest.mark.parametrize("dtype", ["U", "S"])
+def test_update_values_does_not_truncate_strings(values_table, dtype):
+    widget = values_table
+    # a fixed width string column (2 characters)
+    widget._table["note"] = np.array(["a", "bb", "", "c"], dtype=dtype)
+    long_note = "a much longer note than before"
+
+    assert widget.update_values("note", [2], [long_note])
+
+    assert widget._table["note"][1] == long_note
+    assert _display(widget, 2, "note") == long_note
+    # the model sees the same column
+    assert widget._model._table["note"] is widget._table["note"]
+
+
+def test_update_values_read_only_column(values_table):
+    widget = values_table
+    widget._table["score"].flags.writeable = False
+    assert widget.update_values("score", [1], [4.0])
+    assert widget._table["score"][0] == 4.0
+    assert widget._model._table["score"] is widget._table["score"]

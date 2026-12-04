@@ -12,6 +12,9 @@ from napari_track_edit.application_menus.editing_selection_menu import (
 )
 from napari_track_edit.application_menus.feature_widget import FeatureWidget
 from napari_track_edit.application_menus.group_widget import GroupWidget
+from napari_track_edit.application_menus.proofreading_settings_widget import (
+    ProofreadingSettingsWidget,
+)
 from napari_track_edit.application_menus.proofreading_widget import (
     ProofreadingWidget,
 )
@@ -36,6 +39,10 @@ MENU_WIDGETS: dict[str, MenuWidgetConfig] = {
     "Groups": {"widget": GroupWidget, "location": "right"},
     "Table": {"widget": ColoredTableWidget, "location": "right"},
     "Proofreading": {"widget": ProofreadingWidget, "location": "right"},
+    "Proofreading settings": {
+        "widget": ProofreadingSettingsWidget,
+        "location": "right",
+    },
     "Lineage View": {"widget": TreeWidget, "location": "bottom"},
 }
 
@@ -137,4 +144,7 @@ Feature_LauncherWidget = _make_single_menu_widget_class("Features")
 Groups_LauncherWidget = _make_single_menu_widget_class("Groups")
 Table_LauncherWidget = _make_single_menu_widget_class("Table")
 Proofreading_LauncherWidget = _make_single_menu_widget_class("Proofreading")
+ProofreadingSettings_LauncherWidget = _make_single_menu_widget_class(
+    "Proofreading settings"
+)
 LineageView_LauncherWidget = _make_single_menu_widget_class("Lineage View")

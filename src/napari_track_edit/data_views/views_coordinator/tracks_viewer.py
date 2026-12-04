@@ -387,6 +387,13 @@ class TracksViewer:
 
         self._disconnect_tracks()
 
+        # A loaded geff loses the defaults of the proofreading columns (qc_*): restore
+        # them before the user adds nodes or links, whether or not a proofreading tab
+        # is open. Cheap: only the column schemas are touched.
+        from napari_track_edit.proofreading.storage import fix_defaults
+
+        fix_defaults(tracks)
+
         self.tracks = tracks
         # Forget outgoing tracks first, because they might have a different value bound
         # to tracklet_key
