@@ -19,6 +19,11 @@ frame in the original, see TracksSnapshot.diameter_at)
 - ``in_frame_range``: the frame lies within the corrected version's first and last
   frame. Original nodes outside it were cropped away, not corrected; count only
   rows with in_frame_range when measuring what was corrected.
+- ``in_window``: in_frame_range, and the frame lies within the frames to proofread
+  (``frames`` of compare: the window that was corrected, both frames included; the
+  whole movie when None, then in_window equals in_frame_range). Outside the window
+  nothing was meant to be corrected, so neither a change nor its absence says
+  anything there. Links (below) use their target's frame.
 - ``size_log2``: log2(corrected size / original size) of a kept node.
 - ``moved``: distance between the kept node's two positions, in D.
 - ``resegmented``: kept node with |size_log2| > ``resegment_log2`` (0.3, about 23 %)
@@ -28,6 +33,10 @@ frame in the original, see TracksSnapshot.diameter_at)
 - ``division_added``: kept node with out-degree < 2 in the original and >= 2 in the
   corrected version (a missed division when the original had one child).
   ``division_removed``: out-degree >= 2 -> < 2 (a false or shifted division).
+  ``division_in_window``: a link from the node, in either version, ends inside
+  the frames to proofread (its target's frame, as for links): a division counts
+  by its daughters' frame, like the division lists of the Proofreading tab, and
+  Comparison.summary counts division_added / division_removed with it.
 - ``is_start``: kept node without parent in the original, after the original's first
   frame. ``start_joined``: kept node with in-degree 0 -> >= 1.
 - ``is_end``: kept node without children in the original, before the original's last
@@ -84,7 +93,10 @@ and target in-degree 1), "division" (source out-degree >= 2), "merge" (target
 in-degree >= 2), "division+merge", or "" when the link is not in that version;
 ``source_*`` and ``target_*``: node labels of the link's two nodes; ``checked`` and
 ``checked_by``: those of the target (a node's annotation is that of its incoming
-link).
+link). ``in_frame_range``: both nodes in the corrected version's frame range;
+``in_window``: that, and the target's frame within the frames to proofread.
+
+Comparison.summary counts only rows in the window by default.
 
 Original-tracking features (compute_link_scores on the original) are joined to the
 original links, and to the nodes as ``in_<feature>`` for nodes with exactly one
@@ -149,6 +161,28 @@ class CompareError(ValueError):
     """The two versions cannot be compared (the message says why)."""
 
 
+FrameWindow = tuple[int, int]
+
+
+def check_frames(frames) -> FrameWindow | None:
+    """A frame window as (first, last) ints (None: the whole movie).
+
+    Raises:
+        ValueError: Not two whole numbers, or the first after the last.
+    """
+    if frames is None:
+        return None
+    values = tuple(frames)
+    if len(values) != 2 or any(
+        isinstance(v, bool) or not float(v).is_integer() for v in values
+    ):
+        raise ValueError(f"frames must be two whole numbers (first, last): {frames!r}")
+    first, last = (int(v) for v in values)
+    if last < first:
+        raise ValueError(f"frames: the first ({first}) is after the last ({last})")
+    return first, last
+
+
 @dataclass(frozen=True)
 class CompareSettings:
     """Thresholds and tolerances of the labels (see the module docstring).
@@ -182,25 +216,62 @@ class Comparison:
         settings: The thresholds used.
         warnings: Problems found while comparing (e.g. node ids in different
             frames), as text for the user.
+        frames: The frames to proofread the labels' in_window refers to (both
+            included); None: the whole movie.
+        original, corrected: The two versions as compared (not saved by save;
+            None for a comparison read back from tables).
     """
 
     links: pd.DataFrame
     nodes: pd.DataFrame
     settings: CompareSettings = field(default_factory=CompareSettings)
     warnings: list[str] = field(default_factory=list)
+    frames: FrameWindow | None = None
+    original: TracksSnapshot | None = field(default=None, repr=False, compare=False)
+    corrected: TracksSnapshot | None = field(default=None, repr=False, compare=False)
 
-    def summary(self, in_frame_range: bool = True) -> dict[str, int]:
+    @property
+    def window(self) -> FrameWindow | None:
+        """The frames the in_window labels cover: the first and last frame of the
+        nodes in the window (None if there are none)."""
+        t = self.nodes.loc[self._in_window(self.nodes), "t"]
+        if len(t) == 0:
+            return None
+        return int(t.min()), int(t.max())
+
+    @staticmethod
+    def _in_window(table: pd.DataFrame) -> pd.Series:
+        # tables written before the frame window have no in_window column
+        column = "in_window" if "in_window" in table.columns else "in_frame_range"
+        return table[column].astype(bool)
+
+    def summary(
+        self, in_frame_range: bool = True, in_window: bool | None = None
+    ) -> dict[str, int]:
         """Counts of every label.
 
         Args:
             in_frame_range: Count only nodes (and links with both nodes) within the
                 corrected version's frame range, leaving out what was cropped.
+            in_window: Count only nodes (links: targets) within the frames to
+                proofread (see ``frames``; implies in_frame_range). None: as
+                in_frame_range (so in_frame_range=False counts everything).
         """
+        if in_window is None:
+            in_window = in_frame_range
         n = self.nodes
         lk = self.links
-        if in_frame_range:
+        if in_window:
+            n = n[self._in_window(n)]
+            lk = lk[self._in_window(lk)]
+        elif in_frame_range:
             n = n[n["in_frame_range"]]
             lk = lk[lk["in_frame_range"]]
+        # divisions by their daughters' frame (division_in_window; tables written
+        # before it: by the node's own)
+        div = n
+        if in_window and "division_in_window" in self.nodes.columns:
+            div = self.nodes[self.nodes["division_in_window"].astype(bool)]
         kept, deleted = n["status"] == KEPT, n["status"] == DELETED
         deleted_tracks = n.loc[deleted, "track_id"].nunique()
         removed = lk["status"] == REMOVED
@@ -230,11 +301,11 @@ class Comparison:
             "split": int(n["split"].sum()),
             "added_split_from": int((n["split_from"] >= 0).sum()),
             "parent_changed": int(n["parent_changed"].sum()),
-            "division_added": int(n["division_added"].sum()),
+            "division_added": int(div["division_added"].sum()),
             "division_added_from_1_child": int(
-                (n["division_added"] & (n["out_degree_original"] == 1)).sum()
+                (div["division_added"] & (div["out_degree_original"] == 1)).sum()
             ),
-            "division_removed": int(n["division_removed"].sum()),
+            "division_removed": int(div["division_removed"].sum()),
             "starts": int(n["is_start"].sum()),
             "starts_joined": int((n["is_start"] & n["start_joined"]).sum()),
             "ends": int(n["is_end"].sum()),
@@ -484,6 +555,7 @@ def compare(
     reviewed: np.ndarray | None = None,
     corrected_flags: np.ndarray | None = None,
     node_reviewed: dict[str, np.ndarray] | None = None,
+    frames: FrameWindow | None = None,
 ) -> Comparison:
     """Label every link and node of an original and a corrected tracking.
 
@@ -503,6 +575,9 @@ def compare(
         node_reviewed: Ids of the corrected version's nodes per node-level review
             column (keys of NODE_REVIEW_COLUMNS); a missing column is read from
             the corrected version's annotation (none for a snapshot).
+        frames: The frames to proofread (first, last; both included) for the
+            in_window labels; None: the whole movie. The command line and the
+            dialog default to the window stored with the corrected version.
 
     Returns:
         The link and node tables (see the module docstring for the labels).
@@ -510,8 +585,10 @@ def compare(
     Raises:
         CompareError: The versions differ in their number of space dimensions, or
             share no node id, or a link names a node that is not in its version.
+        ValueError: frames is not a frame window (see check_frames).
     """
     settings = settings or CompareSettings()
+    frames = check_frames(frames)
     messages: list[str] = []
     kwargs = {
         "voxel_size": voxel_size,
@@ -661,6 +738,9 @@ def compare(
         in_frame_range = (times >= t_c.min()) & (times <= t_c.max())
     else:
         in_frame_range = np.zeros(n, dtype=bool)
+    in_window = in_frame_range.copy()
+    if frames is not None:
+        in_window &= (times >= frames[0]) & (times <= frames[1])
 
     # ---- fragments merged: deleted node next to a kept node that grew ----
     radius = settings.neighbour * diam
@@ -723,6 +803,7 @@ def compare(
             "t": times,
             "status": status,
             "in_frame_range": in_frame_range,
+            "in_window": in_window,
             "track_id": per_node(so.track_ids, sc.track_ids, -1),
             **{f"pos_{k}_original": pos_o[:, k] for k in range(ndim)},
             **{f"pos_{k}_corrected": pos_c[:, k] for k in range(ndim)},
@@ -790,6 +871,7 @@ def compare(
             "t_target": times[lt],
             "status": link_status,
             "in_frame_range": in_frame_range[ls] & in_frame_range[lt],
+            "in_window": in_frame_range[ls] & in_window[lt],
             "relinked": relinkable & new_parent[lt],
             "unlinked": relinkable & ~new_parent[lt],
             "source_relinked": relinkable & new_child[ls],
@@ -800,6 +882,10 @@ def compare(
             "target_status": status[lt],
         }
     )
+    # a division by its daughters' frame: a link of either version from the node
+    # ends inside the window (as the link's in_window)
+    link_in_window = in_frame_range[ls] & in_window[lt]
+    nodes["division_in_window"] = np.bincount(ls[link_in_window], minlength=n) > 0
     for key in (
         "division_added",
         "division_removed",
@@ -844,5 +930,11 @@ def compare(
     ).reset_index(drop=True)
     nodes = nodes.sort_values(["node_id", "t"], kind="stable").reset_index(drop=True)
     return Comparison(
-        links=link_table, nodes=nodes, settings=settings, warnings=messages
+        links=link_table,
+        nodes=nodes,
+        settings=settings,
+        warnings=messages,
+        frames=frames,
+        original=so,
+        corrected=sc,
     )

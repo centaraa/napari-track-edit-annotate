@@ -1,4 +1,5 @@
 from pathlib import Path
+from warnings import warn
 
 from funtracks.data_model import Tracks
 from funtracks.import_export import export_to_csv, export_to_geff
@@ -187,6 +188,23 @@ class ExportTypeDialog(QDialog):
         return "tracklet" if self.relabel_checkbox.isChecked() else None
 
 
+def _export_frame_window(tracks: Tracks, folder: Path) -> None:
+    """Keep the frames to proofread of the tracks in the exported geff (written by
+    export_to_geff into folder/tracks.geff; see proofreading.geff_meta)."""
+    from napari_track_edit.proofreading.geff_meta import (
+        get_frame_window,
+        write_frame_window,
+    )
+
+    frames = get_frame_window(tracks)
+    if frames is None:
+        return
+    try:
+        write_frame_window(folder, frames)
+    except Exception as e:  # noqa: BLE001 - the export itself succeeded
+        warn(f"Exported, but not the frames to proofread: {e}", stacklevel=2)
+
+
 class ExportDialog:
     """Handles exporting tracks to CSV, geff or a SQL database."""
 
@@ -333,6 +351,7 @@ class ExportDialog:
                     seg_relabel=seg_label_attr,
                     seg_file_format=seg_file_format,
                 )
+                _export_frame_window(tracks, file_path)
                 return True
             except ValueError as e:
                 QMessageBox.warning(parent, "Export Error", str(e))

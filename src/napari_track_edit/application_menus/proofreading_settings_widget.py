@@ -8,15 +8,25 @@ that side. Changing a setting scores the links again in the background (see
 ProofreadingSession), so the effect shows right away. The settings of the lists built
 from several scores (suspicious divisions, cascades, missed divisions, track starts
 and ends) only rebuild the list; they stay editable when a score switch is off.
+
+The settings are the user's defaults, saved between sessions ("Reset to defaults"
+brings back the built-in ones). The frames to proofread (General section) belong to
+the shown tracks and are saved in their geff; the histograms count only the values
+inside them (see counted_values).
+
+"Tune from corrected movies" suggests list thresholds from a library of corrected
+movies (see tuning_section and proofreading.tuning).
 """
 
 from __future__ import annotations
 
 import contextlib
+import weakref
 
 import napari
 import numpy as np
 import pyqtgraph as pg
+from qtpy.QtCore import QTimer
 from qtpy.QtWidgets import (
     QCheckBox,
     QDoubleSpinBox,
@@ -24,6 +34,7 @@ from qtpy.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QMessageBox,
     QPushButton,
     QSpinBox,
     QVBoxLayout,
@@ -34,6 +45,8 @@ from napari_track_edit.application_menus.proofreading_session import (
     SCORE_INFO,
     ProofreadingSession,
 )
+from napari_track_edit.application_menus.proofreading_widget import THRESHOLD_DELAY
+from napari_track_edit.application_menus.tuning_section import TuningSection
 from napari_track_edit.proofreading.divisions import (
     CASCADE,
     DIV_CHILDREN,
@@ -51,6 +64,17 @@ from napari_track_edit.proofreading.review import (
     MISSED_DIVISION,
     SUSPICIOUS,
     exceeds,
+    in_frames,
+    link_target_times,
+    segments_in_frames,
+)
+from napari_track_edit.proofreading.score_info import (
+    DIAMETER_RANGE,
+    DIAMETER_WINDOW_RANGE,
+    FRAME_RANGE,
+    REVIEW_SETTING_RANGES,
+    SCORE_SETTING_RANGES,
+    VOXEL_RANGE,
 )
 from napari_track_edit.proofreading.scores import (
     AMBIGUITY,
@@ -75,6 +99,14 @@ _VOXEL_TOOLTIP = (
 _VOXEL_TOOLTIP_WORLD = (
     "The positions are in µm already, so they are used as they are. This voxel size "
     "only converts the nuclei's sizes (num_pixels or area) to µm."
+)
+_FRAMES_TOOLTIP = (
+    "The lists, 'Next to fix' and the histograms show only items with a link whose "
+    "target frame lies in these frames (a start, end or segment of one node: its "
+    "node's frame; a segment: any of its nodes). An item partly inside is shown "
+    "whole. The scores are still computed over the whole movie. Kept with these "
+    "tracks, not with the defaults, and stored in the geff when they are saved as "
+    "geff; tracks from a database keep them only while napari is open."
 )
 _WORLD_TOOLTIP = (
     "Tick if the positions of these tracks are in µm already although they have no "
@@ -115,22 +147,63 @@ _BAD_BAR_BRUSH = (220, 90, 90)
 _SIDE_WORDS = {BELOW: "below", BOTH: "with |value| at or above"}
 
 
-def counted_values(scores, key: str) -> np.ndarray:
+#: (scores, snapshot, frames, links inside): the latest window mask of the links, so
+#: that the histograms drawn together look the targets' frames up once. Scores and
+#: snapshot are held weakly (closed tracks are not kept alive); clear_inside_cache
+#: forgets the mask too.
+_INSIDE_CACHE: list = [None, None, None, None]
+
+
+def clear_inside_cache() -> None:
+    """Forget the cached window mask (other tracks, or the tab closes)."""
+    _INSIDE_CACHE[:] = [None, None, None, None]
+
+
+def _links_inside(scores, snapshot, frames) -> np.ndarray:
+    """(E,) whether each scored link's target is inside the frames (cached for the
+    latest scores, snapshot and frames)."""
+    cached_scores, cached_snapshot, cached_frames, inside = _INSIDE_CACHE
+    if (
+        cached_scores is not None
+        and cached_scores() is scores
+        and cached_snapshot() is snapshot
+        and cached_frames == frames
+    ):
+        return inside
+    inside = in_frames(link_target_times(snapshot, scores.edges), frames)
+    _INSIDE_CACHE[:] = [weakref.ref(scores), weakref.ref(snapshot), frames, inside]
+    return inside
+
+
+def counted_values(
+    scores, key: str, snapshot=None, frames: tuple[int, int] | None = None
+) -> np.ndarray:
     """The values of a score that its histogram counts (ScoreInfo.counts), without
     NaN: one per link, one per division (the per-division features are the same on
     each of its links: the first link of each mother) or one per segment
-    (qc_track_size: every segment, also those of one node)."""
+    (qc_track_size: every segment, also those of one node).
+
+    With ``frames`` (and the snapshot the scores were computed on), only the values
+    inside the frames to proofread, as in the lists: links whose target frame is
+    inside, divisions with a daughter inside, segments with a node inside."""
     if scores is None:
         return np.zeros(0)
+    if snapshot is None:
+        frames = None
     counts = SCORE_INFO[key].counts
     if counts == "segments" and scores.segment_sizes is not None:
         values = np.asarray(scores.segment_sizes.segment_track_size, dtype=float)
+        segments = scores.segment_sizes.segments
+        if frames is not None and len(segments.segment_index) == len(snapshot.times):
+            values = values[segments_in_frames(segments, snapshot.times, frames)]
         return values[~np.isnan(values)]
     values = scores.values.get(key)
     if values is None:
         return np.zeros(0)
     values = np.asarray(values, dtype=float)
     finite = ~np.isnan(values)
+    if frames is not None:
+        finite &= _links_inside(scores, snapshot, frames)
     if counts == "divisions":
         sources = np.asarray(scores.edges, dtype=np.int64).reshape(-1, 2)[finite, 0]
         _, first = np.unique(sources, return_index=True)
@@ -214,7 +287,10 @@ class ScoreHistogram(QWidget):
         self.setToolTip(self.session.score_tooltip(self.key))
         # inf (e.g. an ambiguity where another node sits on the prediction) counts as
         # above any threshold, in the last bin
-        self.values = counted_values(self.session.scores, self.key)
+        session = self.session
+        self.values = counted_values(
+            session.scores, self.key, session.snapshot, session.frame_window
+        )
         low, high = SCORE_INFO[self.key].hist_range
         if len(self.values):
             counts, edges = np.histogram(
@@ -251,8 +327,11 @@ class ScoreHistogram(QWidget):
         n_total = len(self.values)
         n_bad = int(exceeds(self.values, threshold, self.direction).sum())
         side = _SIDE_WORDS.get(self.direction, "at or above")
+        frames = self.session.frame_window
+        where = "" if frames is None else f" (frames {frames[0]}–{frames[1]})"
         self.label.setText(
-            f"{info.label}: {n_bad} of {n_total} {info.counts} {side} {threshold:g}"
+            f"{info.label}: {n_bad} of {n_total} {info.counts}{where} {side} "
+            f"{threshold:g}"
         )
 
     def _update_bars(self, threshold: float) -> None:
@@ -298,6 +377,8 @@ class ProofreadingSettingsWidget(QWidget):
         layout = QVBoxLayout()
         layout.addWidget(self._make_general())
         layout.addWidget(self._make_compare())
+        self.tuning = TuningSection(self.session, self)
+        layout.addWidget(self.tuning)
         layout.addWidget(self._make_comparison())
         layout.addWidget(self._make_step())
         layout.addWidget(self._make_size())
@@ -321,8 +402,14 @@ class ProofreadingSettingsWidget(QWidget):
         session.tracks_changed.connect(self._on_tracks_changed)
         session.diameter_message.connect(self._on_message)
         session.review_settings_changed.connect(self._on_review_settings_changed)
+        session.frame_window_changed.connect(self._on_frame_window_changed)
+        session.defaults_applied.connect(self._on_defaults_applied)
+        session.defaults_save_failed.connect(self._on_message)
         self.viewer.dims.events.current_step.connect(self._update_frame_diameter)
         self._on_tracks_changed()
+        self._on_frame_window_changed()
+        if session.defaults_message:
+            self.status.setText(session.defaults_message)
 
     # ---------------------------------------------------------------- layout
 
@@ -331,9 +418,44 @@ class ProofreadingSettingsWidget(QWidget):
         box = QGroupBox("General")
         form = QFormLayout()
 
+        window_row = QHBoxLayout()
+        self.whole_movie = QCheckBox("Whole movie")
+        self.whole_movie.setChecked(True)
+        self.whole_movie.setToolTip(
+            "List items in every frame. Untick to proofread only the frames from "
+            "... to ... (both included), e.g. the part of the movie that has to be "
+            "corrected perfectly; unticked again, the frames used last for these "
+            "tracks come back."
+        )
+        self.whole_movie.toggled.connect(self._on_whole_movie)
+        self.window_from = _int_spin(0, *FRAME_RANGE)
+        self.window_to = _int_spin(0, *FRAME_RANGE)
+        # the arrows step the window: list again shortly after the last step (Enter
+        # and leaving the box list at once)
+        self._window_timer = QTimer(self)
+        self._window_timer.setSingleShot(True)
+        self._window_timer.setInterval(THRESHOLD_DELAY)
+        self._window_timer.timeout.connect(self._apply_window)
+        for spin in (self.window_from, self.window_to):
+            spin.setToolTip(_FRAMES_TOOLTIP)
+            spin.valueChanged.connect(self._on_window_edited)
+            spin.editingFinished.connect(self._apply_window)
+        window_row.addWidget(self.whole_movie)
+        window_row.addWidget(QLabel("from"))
+        window_row.addWidget(self.window_from)
+        window_row.addWidget(QLabel("to"))
+        window_row.addWidget(self.window_to)
+        form.addRow("Frames to proofread", window_row)
+        #: Says when no node of the movie lies in the frames to proofread.
+        self.window_warning = QLabel("")
+        self.window_warning.setWordWrap(True)
+        self.window_warning.setStyleSheet("color: #e0a040")
+        self.window_warning.setVisible(False)
+        form.addRow(self.window_warning)
+
         voxel_row = QHBoxLayout()
         self.voxel_spins = [
-            _spin(v, 0.001, 1000.0, 0.01, 3, " µm") for v in s.user_voxel
+            _spin(v, *VOXEL_RANGE, 0.01, 3, " µm") for v in s.user_voxel
         ]
         for i, spin in enumerate(self.voxel_spins):
             spin.valueChanged.connect(lambda value, i=i: self._on_voxel(i, value))
@@ -359,7 +481,7 @@ class ProofreadingSettingsWidget(QWidget):
         self.per_frame.toggled.connect(self._on_per_frame)
         form.addRow(self.per_frame)
 
-        self.diameter_window = _int_spin(s.diameter_window, 0, 50)
+        self.diameter_window = _int_spin(s.diameter_window, *DIAMETER_WINDOW_RANGE)
         self.diameter_window.setToolTip(
             "A frame's diameter is the median over the nuclei of that frame and of "
             "this many frames before and after it."
@@ -375,7 +497,7 @@ class ProofreadingSettingsWidget(QWidget):
         form.addRow(self.frame_diameter_label)
 
         diameter_row = QHBoxLayout()
-        self.diameter = _spin(s.diameter, 0.01, 10000.0, 1.0, 2, " µm")
+        self.diameter = _spin(s.diameter, *DIAMETER_RANGE, 1.0, 2, " µm")
         self.diameter.setToolTip(
             "Measured as the median nucleus diameter of the movie (Recompute); you "
             "can change it. Used for all frames when scaling per frame is off, else "
@@ -391,6 +513,19 @@ class ProofreadingSettingsWidget(QWidget):
         diameter_row.addWidget(self.diameter_button)
         form.addRow("Whole-movie diameter", diameter_row)
 
+        reset_row = QHBoxLayout()
+        self.reset_button = QPushButton("Reset to defaults")
+        self.reset_button.setToolTip(
+            "Every setting and list threshold back to its built-in default. Your "
+            "settings are saved as your defaults whenever you change them. The frames "
+            "to proofread (they belong to the tracks), the library folder and the "
+            "tuning target stay."
+        )
+        self.reset_button.clicked.connect(self._on_reset)
+        reset_row.addStretch(1)
+        reset_row.addWidget(self.reset_button)
+        form.addRow(reset_row)
+
         self.status = QLabel("")
         self.status.setWordWrap(True)
         form.addRow(self.status)
@@ -403,7 +538,7 @@ class ProofreadingSettingsWidget(QWidget):
         s = self.session
         box = QGroupBox("z-scores: comparison with the track's neighbouring links")
         form = QFormLayout()
-        self.window = _int_spin(s.settings.window, 1, 20)
+        self.window = _int_spin(s.settings.window, *SCORE_SETTING_RANGES["window"])
         self.window.setToolTip(
             "Each link is compared with this many links before it and after it on "
             "the same track (3: six links); near a track end, more on the other "
@@ -436,7 +571,9 @@ class ProofreadingSettingsWidget(QWidget):
         box.toggled.connect(lambda on: s.update_settings(step=on))
         self.step_box = box
         form = QFormLayout()
-        self.step_floor = _spin(s.settings.step_floor, 0.001, 10.0, 0.01, 3)
+        self.step_floor = _spin(
+            s.settings.step_floor, *SCORE_SETTING_RANGES["step_floor"], 0.01, 3
+        )
         self.step_floor.setToolTip(
             "The spread of the compared steps never counts as less than this many "
             "nucleus diameters per frame, so that a tiny wobble of a cell that hardly "
@@ -457,7 +594,9 @@ class ProofreadingSettingsWidget(QWidget):
         box.toggled.connect(lambda on: s.update_settings(size=on))
         self.size_box = box
         form = QFormLayout()
-        self.size_floor = _spin(s.settings.size_floor, 0.001, 10.0, 0.01, 3)
+        self.size_floor = _spin(
+            s.settings.size_floor, *SCORE_SETTING_RANGES["size_floor"], 0.01, 3
+        )
         self.size_floor.setToolTip(
             "The spread of the compared size changes (|log2 ratio|) never counts as "
             "less than this; 0.1 is about a 7 % change."
@@ -484,7 +623,9 @@ class ProofreadingSettingsWidget(QWidget):
         box.toggled.connect(lambda on: s.update_settings(swap=on))
         self.swap_box = box
         form = QFormLayout()
-        self.neighbour_dist = _spin(s.settings.neighbour, 0.01, 100.0, 0.1)
+        self.neighbour_dist = _spin(
+            s.settings.neighbour, *SCORE_SETTING_RANGES["neighbour"], 0.1
+        )
         self.neighbour_dist.setToolTip(
             "Two tracks are neighbours in a frame when their centres are less than "
             "this many nucleus diameters apart."
@@ -493,7 +634,9 @@ class ProofreadingSettingsWidget(QWidget):
             lambda v: s.update_settings(neighbour=v)
         )
         form.addRow("Neighbours: centres within (× diameter)", self.neighbour_dist)
-        self.swap_floor = _spin(s.settings.swap_floor, 0.001, 10.0, 0.05, 3)
+        self.swap_floor = _spin(
+            s.settings.swap_floor, *SCORE_SETTING_RANGES["swap_floor"], 0.05, 3
+        )
         self.swap_floor.setToolTip(
             "Added to the swapped links' prediction error, in nucleus diameters, so "
             "that a tiny difference between two good fits does not give a high score."
@@ -515,7 +658,9 @@ class ProofreadingSettingsWidget(QWidget):
             "flowing as a whole does not raise them."
         )
         form = QFormLayout()
-        self.drift_radius = _spin(s.settings.drift_radius, 0.1, 50.0, 0.5)
+        self.drift_radius = _spin(
+            s.settings.drift_radius, *SCORE_SETTING_RANGES["drift_radius"], 0.5
+        )
         self.drift_radius.setToolTip(
             "Links leaving nuclei whose centres are within this many nucleus "
             "diameters of the link's source count for its drift."
@@ -524,7 +669,9 @@ class ProofreadingSettingsWidget(QWidget):
             lambda v: s.update_settings(drift_radius=v)
         )
         form.addRow("Nuclei within (× diameter)", self.drift_radius)
-        self.drift_links = _int_spin(s.settings.drift_links, 1, 50)
+        self.drift_links = _int_spin(
+            s.settings.drift_links, *SCORE_SETTING_RANGES["drift_links"]
+        )
         self.drift_links.setToolTip(
             "At most this many of the nearest links count for the drift."
         )
@@ -559,7 +706,9 @@ class ProofreadingSettingsWidget(QWidget):
         box.toggled.connect(lambda on: s.update_settings(rel_step=on))
         self.rel_step_box = box
         form = QFormLayout()
-        self.rel_step_floor = _spin(s.settings.rel_step_floor, 0.001, 10.0, 0.01, 3)
+        self.rel_step_floor = _spin(
+            s.settings.rel_step_floor, *SCORE_SETTING_RANGES["rel_step_floor"], 0.01, 3
+        )
         self.rel_step_floor.setToolTip(
             "The spread of the compared relative steps never counts as less than "
             "this many nucleus diameters per frame, so that a tiny wobble does not "
@@ -649,7 +798,9 @@ class ProofreadingSettingsWidget(QWidget):
         box.toggled.connect(lambda on: s.update_settings(segment_size=on))
         self.segment_size_box = box
         form = QFormLayout()
-        self.segment_size_window = _int_spin(s.settings.segment_size_window, 0, 50)
+        self.segment_size_window = _int_spin(
+            s.settings.segment_size_window, *SCORE_SETTING_RANGES["segment_size_window"]
+        )
         self.segment_size_window.setToolTip(
             "A node's size is compared with the median size of the nodes in its frame "
             "and this many frames before and after it."
@@ -706,7 +857,9 @@ class ProofreadingSettingsWidget(QWidget):
             "List a division with a score of at least",
             self._threshold_spin(SUSPICIOUS),
         )
-        self.suspicious_sep = _spin(rs.suspicious_sep_min, 0.0, 10.0, 0.05, 2)
+        self.suspicious_sep = _spin(
+            rs.suspicious_sep_min, *REVIEW_SETTING_RANGES["suspicious_sep_min"], 0.05, 2
+        )
         self.suspicious_sep.setToolTip(
             "Daughters whose centres are closer than this many nucleus diameters."
         )
@@ -714,7 +867,12 @@ class ProofreadingSettingsWidget(QWidget):
             lambda v: s.update_review_settings(suspicious_sep_min=v)
         )
         form.addRow("Daughters closer than (× diameter)", self.suspicious_sep)
-        self.suspicious_size = _spin(rs.suspicious_size_sum, 0.01, 10.0, 0.1, 2)
+        self.suspicious_size = _spin(
+            rs.suspicious_size_sum,
+            *REVIEW_SETTING_RANGES["suspicious_size_sum"],
+            0.1,
+            2,
+        )
         self.suspicious_size.setToolTip(
             "|log2(sum of the daughters' sizes / the mother's size)| above this: 0.8 "
             "is the daughters together below 0.57× or above 1.74× the mother."
@@ -723,7 +881,12 @@ class ProofreadingSettingsWidget(QWidget):
             lambda v: s.update_review_settings(suspicious_size_sum=v)
         )
         form.addRow("Daughters' sizes vs mother, |log2| above", self.suspicious_size)
-        self.suspicious_ambiguity = _spin(rs.suspicious_ambiguity, 0.01, 100.0, 0.5, 2)
+        self.suspicious_ambiguity = _spin(
+            rs.suspicious_ambiguity,
+            *REVIEW_SETTING_RANGES["suspicious_ambiguity"],
+            0.5,
+            2,
+        )
         self.suspicious_ambiguity.setToolTip(
             "A division link whose link ambiguity is above this: another nucleus is "
             "this many times nearer than the linked daughter."
@@ -754,7 +917,11 @@ class ProofreadingSettingsWidget(QWidget):
             "Size change below",
             self._threshold_spin(MISSED_DIVISION),
         )
-        self.missed_radius = _spin(s.review_settings.missed_radius, 0.01, 20.0, 0.1)
+        self.missed_radius = _spin(
+            s.review_settings.missed_radius,
+            *REVIEW_SETTING_RANGES["missed_radius"],
+            0.1,
+        )
         self.missed_radius.setToolTip(
             "A track start (a node without parent) whose centre is within this many "
             "nucleus diameters of the shrinking link's target, in its frame or the "
@@ -777,7 +944,9 @@ class ProofreadingSettingsWidget(QWidget):
             "Shortest segment listed",
             self._threshold_spin(LIFECYCLE),
         )
-        self.edge_frames = _int_spin(rs.edge_frames, 0, 1000)
+        self.edge_frames = _int_spin(
+            rs.edge_frames, *REVIEW_SETTING_RANGES["edge_frames"]
+        )
         self.edge_frames.setToolTip(
             "Starts in the first frames and ends in the last frames of the movie are "
             "expected: only starts later than the first frame + this, and ends "
@@ -787,7 +956,9 @@ class ProofreadingSettingsWidget(QWidget):
             lambda v: s.update_review_settings(edge_frames=v)
         )
         form.addRow("Frames ignored at the movie's start and end", self.edge_frames)
-        self.min_border = _spin(rs.min_border, 0.0, 100.0, 0.5)
+        self.min_border = _spin(
+            rs.min_border, *REVIEW_SETTING_RANGES["min_border"], 0.5
+        )
         self.min_border.setToolTip(
             "Nuclei can enter or leave the field of view: only starts and ends more "
             "than this many nucleus diameters from the border (of the box around all "
@@ -807,7 +978,9 @@ class ProofreadingSettingsWidget(QWidget):
             lambda on: s.update_review_settings(border_yx_only=on)
         )
         form.addRow(self.border_yx_only)
-        self.lifecycle_radius = _spin(rs.lifecycle_radius, 0.01, 20.0, 0.1)
+        self.lifecycle_radius = _spin(
+            rs.lifecycle_radius, *REVIEW_SETTING_RANGES["lifecycle_radius"], 0.1
+        )
         self.lifecycle_radius.setToolTip(
             "Nodes within this many nucleus diameters of a start (in the frames "
             "before it) or of an end (in the frames after it) are shown as "
@@ -817,7 +990,7 @@ class ProofreadingSettingsWidget(QWidget):
             lambda v: s.update_review_settings(lifecycle_radius=v)
         )
         form.addRow("Candidates within (× diameter)", self.lifecycle_radius)
-        self.gap_frames = _int_spin(rs.gap_frames, 1, 100)
+        self.gap_frames = _int_spin(rs.gap_frames, *REVIEW_SETTING_RANGES["gap_frames"])
         self.gap_frames.setToolTip(
             "Candidates are looked for in this many frames before a start or after "
             "an end."
@@ -888,6 +1061,8 @@ class ProofreadingSettingsWidget(QWidget):
         self.session.update_settings(combine=chosen)
 
     def _on_scores_changed(self, _live: bool) -> None:
+        if self.session.scores is None:
+            clear_inside_cache()
         for histogram in self.histograms.values():
             histogram.update_values()
 
@@ -922,6 +1097,150 @@ class ProofreadingSettingsWidget(QWidget):
                 box.setValue(value)
             box.blockSignals(False)
 
+    def _on_whole_movie(self, on: bool) -> None:
+        self._window_timer.stop()
+        self.window_from.setEnabled(not on)
+        self.window_to.setEnabled(not on)
+        if on:
+            self.session.set_frame_window(None)
+            return
+        # back to the frames used last for these tracks, if any
+        last = self.session.last_frame_window()
+        if last is not None:
+            for box, value in zip(
+                (self.window_from, self.window_to), last, strict=True
+            ):
+                box.blockSignals(True)
+                box.setValue(int(value))
+                box.blockSignals(False)
+        self._apply_window()
+
+    def _on_window_edited(self, *_args) -> None:
+        """A frame box changed: the other box follows at once when one passes it;
+        the frames are set shortly after the last change (see _apply_window)."""
+        if self.whole_movie.isChecked():
+            return
+        first, last = self.window_from.value(), self.window_to.value()
+        if first > last:
+            # keep the box just edited, move the other one
+            edited = self.sender()
+            box, value = (
+                (self.window_from, last)
+                if edited is self.window_to
+                else (self.window_to, first)
+            )
+            box.blockSignals(True)
+            box.setValue(value)
+            box.blockSignals(False)
+        self._window_timer.start()
+
+    def _apply_window(self) -> None:
+        """Set the frames to proofread from the boxes."""
+        self._window_timer.stop()
+        if self.whole_movie.isChecked():
+            return
+        first, last = self.window_from.value(), self.window_to.value()
+        self.session.set_frame_window((min(first, last), max(first, last)))
+
+    def _on_frame_window_changed(self) -> None:
+        """Show the frames to proofread of the shown tracks, and count only them."""
+        s = self.session
+        frames = s.frame_window
+        shown = frames or s.movie_frames or (0, 0)
+        has_tracks = s.tracks is not None
+        for widget, value in (
+            (self.whole_movie, frames is None),
+            (self.window_from, shown[0]),
+            (self.window_to, shown[1]),
+        ):
+            widget.blockSignals(True)
+            if isinstance(widget, QCheckBox):
+                widget.setChecked(value)
+            else:
+                widget.setValue(int(value))
+            widget.blockSignals(False)
+        self._window_timer.stop()
+        self.whole_movie.setEnabled(has_tracks)
+        self.window_from.setEnabled(has_tracks and frames is not None)
+        self.window_to.setEnabled(has_tracks and frames is not None)
+        self._update_window_warning()
+        if s.scores is None or s.run_tracks is s.tracks:
+            for histogram in self.histograms.values():
+                histogram.update_values()
+
+    def _update_window_warning(self) -> None:
+        """Say when no node of the movie lies in the frames to proofread (they are
+        kept: e.g. a window meant for a longer version of the movie)."""
+        s = self.session
+        outside = s.frames_outside_movie()
+        if outside:
+            first, last = s.movie_frames
+            self.window_warning.setText(
+                f"No node of these tracks lies in these frames (the tracks have "
+                f"frames {first}–{last}): every list is empty."
+            )
+        self.window_warning.setVisible(outside)
+
+    def _on_reset(self) -> None:
+        answer = QMessageBox.question(
+            self,
+            "Reset to defaults",
+            "Set every proofreading setting and list threshold back to its built-in "
+            "default? The frames to proofread, the library folder and the tuning "
+            "target stay.",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if answer != QMessageBox.Yes:
+            return
+        self.session.reset_to_defaults()
+        self.status.setText("All settings are back to their defaults.")
+
+    def _on_defaults_applied(self) -> None:
+        """Show the session's settings again (e.g. after Reset to defaults)."""
+        s = self.session
+        st = s.settings
+
+        def show(box, value) -> None:
+            box.blockSignals(True)
+            if isinstance(box, (QGroupBox, QCheckBox)):
+                box.setChecked(value)
+            else:
+                box.setValue(value)
+            box.blockSignals(False)
+
+        self.min_reference.setMaximum(2 * st.window)
+        self.drift_min_links.setMaximum(st.drift_links)
+        for box, value in (
+            (self.per_frame, s.per_frame),
+            (self.diameter_window, s.diameter_window),
+            (self.window, st.window),
+            (self.min_reference, st.min_reference),
+            (self.step_box, st.step),
+            (self.step_floor, st.step_floor),
+            (self.size_box, st.size),
+            (self.size_floor, st.size_floor),
+            (self.swap_box, st.swap),
+            (self.neighbour_dist, st.neighbour),
+            (self.swap_floor, st.swap_floor),
+            (self.drift_radius, st.drift_radius),
+            (self.drift_links, st.drift_links),
+            (self.drift_min_links, st.drift_min_links),
+            (self.rel_step_box, st.rel_step),
+            (self.rel_step_floor, st.rel_step_floor),
+            (self.ambiguity_box, st.ambiguity),
+            (self.segment_size_box, st.segment_size),
+            (self.segment_size_window, st.segment_size_window),
+            (self.divisions_box, st.divisions),
+        ):
+            show(box, value)
+        for key, check in self.combine_checks.items():
+            show(check, key in st.combine)
+        self.diameter_window.setEnabled(s.per_frame)
+        self._on_review_settings_changed()
+        self._on_thresholds_changed()
+        self._on_tracks_changed()
+
     def _on_compare(self) -> None:
         """Open the comparison with the original tracking (compare_dialog.py)."""
         from napari_track_edit.application_menus.compare_dialog import (
@@ -936,6 +1255,7 @@ class ProofreadingSettingsWidget(QWidget):
     def _on_tracks_changed(self) -> None:
         """Show the voxel size and diameter that fit the shown tracks."""
         s = self.session
+        self._update_window_warning()  # the movie's frames were measured again
         n_space = s.n_space()
         own = s.has_own_scale()
         world = s.positions_in_world and not own
@@ -1000,6 +1320,9 @@ class ProofreadingSettingsWidget(QWidget):
     def cleanup(self) -> None:
         """Stop listening to the session and the viewer, which outlive this widget.
         Called by MenuManager when the dock is destroyed."""
+        self._window_timer.stop()
+        clear_inside_cache()
+        self.tuning.cleanup()
         s = self.session
         for signal, slot in (
             (s.scores_changed, self._on_scores_changed),
@@ -1007,6 +1330,9 @@ class ProofreadingSettingsWidget(QWidget):
             (s.tracks_changed, self._on_tracks_changed),
             (s.diameter_message, self._on_message),
             (s.review_settings_changed, self._on_review_settings_changed),
+            (s.frame_window_changed, self._on_frame_window_changed),
+            (s.defaults_applied, self._on_defaults_applied),
+            (s.defaults_save_failed, self._on_message),
         ):
             with contextlib.suppress(TypeError, RuntimeError):
                 signal.disconnect(slot)

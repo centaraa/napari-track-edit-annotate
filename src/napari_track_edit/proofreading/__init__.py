@@ -18,6 +18,19 @@ finds when reviewing the high-scoring ones.
   by node (the ground truth for training), with every feature.
 - compare_cli: the comparison from the command line
   (``python -m napari_track_edit.proofreading.compare_cli``).
+- geff_meta: the frames to proofread of a movie, kept in its geff's metadata
+  (``extra["napari_track_edit"]["proofreading"]``) and with its Tracks object, and
+  the geff the tracks were last loaded from or saved to.
+- score_info: how each score and list is shown (label, unit, bad side) and its
+  default list threshold, without Qt (the tabs, the command lines and the tuning
+  share it).
+- user_defaults: the user's proofreading settings, kept between sessions as JSON in
+  the user config dir (also read by the tuning command line).
+- tuning: list thresholds tuned from a library of corrected movies: per list and
+  threshold the items per movie, the share of the corrections caught and the
+  precision, and a suggested threshold for a target.
+- tuning_cli: the library and the tuning from the command line
+  (``python -m napari_track_edit.proofreading.tuning_cli``).
 
 Nothing assumes one parent per node: a person can merge two tracks, and a loaded
 graph can hold merges.

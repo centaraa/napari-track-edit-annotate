@@ -3,7 +3,28 @@
 Asks for the original tracking (the tracker's output, a geff folder), loads it in a
 background thread, compares it with the tracks loaded now (the corrected version,
 see proofreading.compare) and shows the label counts, with a button to save the
-link and node tables for training. The loaded tracks are only read.
+link and node tables for training and one to add the comparison to a library of
+corrected movies (see proofreading.tuning). The loaded tracks are only read.
+
+Frame window: the counts cover the frames to proofread of the loaded (corrected)
+tracks, as set in the Proofreading settings tab (kept in their geff; see
+proofreading.geff_meta); "Whole movie" there means the whole movie. The window
+stored in the original's geff is not used.
+
+Add to library...: the library folder is the one remembered in the user's defaults
+(the "Tune from corrected movies" section of the Proofreading settings tab), and is
+remembered when another one is chosen here; the section then lists the new movie
+(ProofreadingSession.notify_library_changed). The name offered is the corrected
+geff's (for funtracks' tracks.geff its folder's), else the original's: the same as
+tuning_cli add. It asks before replacing an entry of that name (a folder that is not
+an entry is never replaced). When the library holds the same movie (the same
+original tracking, see tuning.find_duplicates) under another name, it offers to
+replace that older entry (the default), to add anyway (it then counts twice) or to
+cancel. The entry is written in a background
+thread (the dialog shows that it is busy) and records the corrected geff's path, or
+"loaded in napari (unsaved)" when the tracks were edited since they were loaded or
+saved (or never were). A comparison without a node in its frames to proofread is
+not added.
 
 Units: positions in µm, as for the proofreading (the session's voxel size, or the
 geff's axes scale when funtracks applied it on import); distances are compared in
@@ -17,14 +38,18 @@ from pathlib import Path
 
 import numpy as np
 from napari.qt.threading import create_worker
-from qtpy.QtCore import QObject, Qt, QTimer
+from qtpy.QtCore import QEventLoop, QObject, Qt, QTimer
 from qtpy.QtGui import QFont
 from qtpy.QtWidgets import (
+    QApplication,
     QDialog,
     QDialogButtonBox,
     QFileDialog,
+    QFormLayout,
+    QHBoxLayout,
     QHeaderView,
     QLabel,
+    QLineEdit,
     QMessageBox,
     QProgressDialog,
     QPushButton,
@@ -45,7 +70,20 @@ from napari_track_edit.proofreading.compare import (
     node_reviews,
     reviewed_nodes,
 )
+from napari_track_edit.proofreading.geff_meta import (
+    get_frame_window,
+    get_geff_path,
+)
 from napari_track_edit.proofreading.snapshot import TracksSnapshot, geff_axes_scale
+from napari_track_edit.proofreading.tuning import (
+    META_FILE,
+    add_to_library,
+    default_entry_name,
+    find_duplicates,
+    movie_fingerprint,
+    remove_from_library,
+    safe_name,
+)
 
 TITLE = "Compare with original"
 
@@ -167,6 +205,11 @@ SUMMARY_ROWS: list = [
 ]
 
 _last_dir = ""
+#: What add_to_library records as the corrected version's path when the tracks
+#: were not loaded from or saved to a geff, or were edited since.
+LOADED_IN_NAPARI = "loaded in napari (unsaved)"
+#: The answers to "the library holds this movie already" (ask_duplicate).
+DUPLICATE_REPLACE, DUPLICATE_ADD, DUPLICATE_CANCEL = "replace", "add", "cancel"
 
 
 # ----------------------------------------------------------------- loading
@@ -274,7 +317,23 @@ class CompareJob(QObject):
         self.result: Comparison | None = None
         self.summary_dialog: CompareSummaryDialog | None = None
         self.cancelled = False
+        self.session = session
         self.voxel_size = tuple(float(v) for v in session.voxel_size())
+        #: The frames to proofread (None: whole movie): the corrected tracks'.
+        self.frames, self.frames_source = frames_to_compare(corrected)
+        corrected_path = get_geff_path(corrected)
+        #: The geff the corrected tracks came from or went to (also when edited
+        #: since): the library entry's name by default.
+        self.corrected_geff = get_geff_path(corrected, edited=True)
+        #: Recorded with the comparison in a library.
+        self.record = {
+            "score_settings": session.settings,
+            "review_settings": getattr(session, "review_settings", None),
+            "corrected_path": (
+                LOADED_IN_NAPARI if corrected_path is None else str(corrected_path)
+            ),
+            "extra": {"frames_source": self.frames_source},
+        }
         options = {
             "voxel_size": self.voxel_size,
             "default_diameter": float(session.diameter),
@@ -290,6 +349,7 @@ class CompareJob(QObject):
             "corrected_flags": reviewed_nodes(corrected, CORRECTED_KEY),
             "node_reviewed": node_reviews(corrected),
             "score_settings": session.settings,
+            "frames": self.frames,
         }
         self._stage = "Starting"
         self._started = time.perf_counter()
@@ -358,7 +418,14 @@ class CompareJob(QObject):
             return
         self.result = result
         self.summary_dialog = CompareSummaryDialog(
-            result, self.geff, self.voxel_size, self._parent
+            result,
+            self.geff,
+            self.voxel_size,
+            self._parent,
+            record=self.record,
+            session=self.session,
+            frames_source=self.frames_source,
+            corrected_geff=self.corrected_geff,
         )
         self.summary_dialog.show()
 
@@ -383,8 +450,103 @@ class CompareJob(QObject):
 # ----------------------------------------------------------------- summary
 
 
+#: Where the frames to proofread of a comparison come from (frames_to_compare).
+FRAMES_OF_TRACKS = "set for the loaded tracks"
+NO_FRAMES = "none set"
+
+
+def frames_to_compare(corrected) -> tuple[tuple[int, int] | None, str]:
+    """The frames to proofread for a comparison and where they come from: those of
+    the corrected (loaded) tracks, or none (the whole movie). The window stored in
+    the original's geff is not used: "Whole movie" means the whole movie."""
+    frames = get_frame_window(corrected)
+    if frames is not None:
+        return frames, FRAMES_OF_TRACKS
+    return None, NO_FRAMES
+
+
+def describe_window(result: Comparison, source: str = "") -> str:
+    """Which frames the counts cover, for the summary."""
+    window = result.window
+    span = "" if window is None else f"frames {window[0]}–{window[1]}"
+    if result.frames is None:
+        return f"Counts within the corrected version's {span}".rstrip()
+    first, last = result.frames
+    text = f"Counts within the frames to proofread, {first}–{last}"
+    if source and source != NO_FRAMES:
+        text += f" ({source})"
+    if window is not None and window != result.frames:
+        text += f" (with nodes: {span})"
+    elif window is None:
+        text += " (no nodes there)"
+    return text
+
+
+class AddToLibraryDialog(QDialog):
+    """Asks for the library folder (the remembered one by default) and the movie's
+    name in it."""
+
+    def __init__(self, folder: str, name: str, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setWindowTitle("Add to library")
+        layout = QVBoxLayout(self)
+        intro = QLabel(
+            "A library is a folder of corrected movies, one entry per movie: the "
+            "label tables, the original tracks and the settings used. The list "
+            "thresholds can be tuned from it (Proofreading settings tab, Tune from "
+            "corrected movies)."
+        )
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+        form = QFormLayout()
+        row = QHBoxLayout()
+        self.folder = QLineEdit(folder)
+        self.folder.setPlaceholderText("Choose a folder")
+        self.folder.setToolTip("The library folder (remembered for next time).")
+        self.browse = QPushButton("Choose...")
+        self.browse.clicked.connect(self._browse)
+        row.addWidget(self.folder, 1)
+        row.addWidget(self.browse)
+        form.addRow("Library folder", row)
+        self.name = QLineEdit(name)
+        self.name.setToolTip(
+            "The movie's name in the library (its entry's folder name; characters "
+            "not allowed in file names become _)."
+        )
+        form.addRow("Movie name", self.name)
+        layout.addLayout(form)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        self.ok_button = buttons.button(QDialogButtonBox.Ok)
+        self.ok_button.setText("Add")
+        layout.addWidget(buttons)
+        self.folder.textChanged.connect(self._update_ok)
+        self.name.textChanged.connect(self._update_ok)
+        self._update_ok()
+
+    def _browse(self) -> None:
+        folder = QFileDialog.getExistingDirectory(
+            self,
+            "Library of corrected movies (a folder)",
+            self.folder.text(),
+            load_dialog_options(directories=True),
+        )
+        if folder:
+            self.folder.setText(folder)
+
+    def _update_ok(self) -> None:
+        self.ok_button.setEnabled(
+            bool(self.folder.text().strip() and self.name.text().strip())
+        )
+
+    def values(self) -> tuple[str, str]:
+        """(folder, name) as entered."""
+        return self.folder.text().strip(), self.name.text().strip()
+
+
 class CompareSummaryDialog(QDialog):
-    """The label counts of a comparison, and Save table..."""
+    """The label counts of a comparison, Save table... and Add to library..."""
 
     def __init__(
         self,
@@ -392,33 +554,39 @@ class CompareSummaryDialog(QDialog):
         geff: Path,
         voxel_size,
         parent: QWidget | None = None,
+        record: dict | None = None,
+        session=None,
+        frames_source: str = "",
+        corrected_geff: Path | str | None = None,
     ):
         super().__init__(parent)
         self.result = result
         self.geff = Path(geff)
+        #: The corrected tracks' geff, if known (for the default entry name).
+        self.corrected_geff = corrected_geff
+        #: Whether Add to library... is writing (in a background thread).
+        self.busy = False
+        self.voxel_size = tuple(voxel_size)
+        self.record = dict(record or {})
+        #: The ProofreadingSession: remembers the library folder (or None).
+        self.session = session
         self.setWindowTitle(TITLE)
         self.saved: tuple[Path, Path] | None = None
-        summary = result.summary(in_frame_range=True)
+        #: The library entry written by Add to library... (its folder).
+        self.added: Path | None = None
+        summary = result.summary(in_frame_range=True, in_window=True)
         nodes = result.nodes
         diameter = float(np.nanmedian(nodes["diameter"])) if len(nodes) else np.nan
         settings = result.settings
 
         layout = QVBoxLayout(self)
-        in_range = nodes["in_frame_range"].to_numpy(bool)
-        t_range = nodes.loc[in_range, "t"]
-        frames = (
-            f"frames {int(t_range.min())}-{int(t_range.max())}" if len(t_range) else ""
-        )
-        cropped = int((~in_range).sum())
+        in_window = nodes["in_window"].to_numpy(bool)
+        left_out = int((~in_window).sum())
         lines = [
             f"Original: {self.geff}",
             "Corrected: the tracks loaded now",
-            f"Counts within the corrected version's {frames}"
-            + (
-                f" ({cropped} original nodes outside them are left out)."
-                if cropped
-                else "."
-            ),
+            describe_window(result, frames_source)
+            + (f" ({left_out} nodes outside them are left out)." if left_out else "."),
             (
                 f"Voxel size ({', '.join(('z', 'y', 'x')[-len(voxel_size) :])}): "
                 f"{', '.join(f'{v:g}' for v in voxel_size)} µm; "
@@ -480,8 +648,16 @@ class CompareSummaryDialog(QDialog):
             "version, with every label) as parquet or CSV."
         )
         buttons.addButton(self.save_button, QDialogButtonBox.ActionRole)
+        self.library_button = QPushButton("Add to library...")
+        self.library_button.setToolTip(
+            "Keep this comparison in a folder of corrected movies (a library), from "
+            "which the list thresholds can be tuned: one entry per movie, with the "
+            "label tables, the original tracks and the settings used."
+        )
+        buttons.addButton(self.library_button, QDialogButtonBox.ActionRole)
         buttons.rejected.connect(self.reject)
         self.save_button.clicked.connect(lambda: self.save_table())
+        self.library_button.clicked.connect(lambda: self.add_to_library())
         layout.addWidget(buttons)
 
     def count(self, key: str) -> int:
@@ -526,6 +702,183 @@ class CompareSummaryDialog(QDialog):
             self, TITLE, f"Saved\n{links}\n{nodes}\n(one row per link / node)."
         )
         return self.saved
+
+    def default_name(self) -> str:
+        """The movie's name in a library: the corrected geff's name (for funtracks'
+        tracks.geff its folder's), else the original's (as tuning_cli add)."""
+        return default_entry_name(self.corrected_geff, self.geff)
+
+    def library_folder(self) -> str:
+        """The library folder to offer: the one remembered in the user's defaults."""
+        return str(getattr(self.session, "library_folder", "") or "")
+
+    def add_to_library(
+        self, folder: Path | str | None = None, name: str | None = None
+    ) -> Path | None:
+        """Add the comparison to a library (asks for the folder, the remembered
+        one by default, and the name when not given; asks before replacing an entry
+        of that name). The folder is remembered in the user's defaults.
+
+        Returns:
+            The entry's folder, or None (cancelled or failed).
+        """
+        if folder is None or name is None:
+            dialog = AddToLibraryDialog(
+                str(folder) if folder is not None else self.library_folder(),
+                name if name is not None else self.default_name(),
+                self,
+            )
+            if dialog.exec_() != QDialog.Accepted:
+                return None
+            folder, name = dialog.values()
+            if not folder or not name:
+                return None
+        folder = Path(folder)
+        try:
+            entry = safe_name(name)
+        except ValueError as e:
+            QMessageBox.warning(self, TITLE, str(e))
+            return None
+        if self.result.window is None:
+            QMessageBox.warning(
+                self,
+                TITLE,
+                "No node of the comparison is in its frames to proofread: there is "
+                "nothing to learn from, so it is not added to the library.",
+            )
+            return None
+        target = folder / entry
+        overwrite = False
+        if target.exists():
+            if not (target.is_dir() and (target / META_FILE).is_file()):
+                QMessageBox.warning(
+                    self,
+                    TITLE,
+                    f"{target} exists and is not a movie of the library: it is not "
+                    "replaced. Choose another name or another library folder.",
+                )
+                return None
+            answer = QMessageBox.question(
+                self,
+                TITLE,
+                f"The library has a movie {entry!r} already. Replace it?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if answer != QMessageBox.Yes:
+                return None
+            overwrite = True
+        same = find_duplicates(
+            folder,
+            movie_fingerprint(self.result.nodes, self.result.links),
+            exclude=entry,
+        )
+        replace: list[str] = []
+        if same:
+            choice = self.ask_duplicate(same)
+            if choice == DUPLICATE_CANCEL:
+                return None
+            if choice == DUPLICATE_REPLACE:
+                replace = same
+        error = self._write_entry(
+            folder,
+            name,
+            original_path=self.geff,
+            voxel_size=self.voxel_size,
+            overwrite=overwrite,
+            **self.record,
+        )
+        if isinstance(error, ImportError):
+            QMessageBox.warning(
+                self, TITLE, f"Adding to a library needs pyarrow ({error})."
+            )
+            return None
+        if error is not None:
+            QMessageBox.warning(self, TITLE, f"Could not add to the library:\n{error}")
+            return None
+        for older in replace:  # only once the new entry is written
+            try:
+                remove_from_library(folder, older)
+            except (OSError, ValueError) as e:
+                QMessageBox.warning(
+                    self, TITLE, f"Could not remove the older entry {older!r}:\n{e}"
+                )
+        if hasattr(self.session, "set_library_folder"):
+            self.session.set_library_folder(str(folder))
+            # the tuning section lists the new movie (also for the same folder)
+            self.session.notify_library_changed()
+        QMessageBox.information(
+            self, TITLE, f"Added {entry!r} to the library\n{folder}"
+        )
+        return self.added
+
+    def ask_duplicate(self, same: list[str]) -> str:
+        """Ask what to do with a movie the library holds already (same original):
+        DUPLICATE_REPLACE (default), DUPLICATE_ADD or DUPLICATE_CANCEL."""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Question)
+        box.setWindowTitle(TITLE)
+        box.setText(
+            f"The library holds this movie already (the same original tracking), "
+            f"as {', '.join(map(repr, same))}. Added again, it counts twice in the "
+            "tuning."
+        )
+        replace = box.addButton("Replace the older entry", QMessageBox.AcceptRole)
+        add = box.addButton("Add anyway", QMessageBox.DestructiveRole)
+        box.addButton(QMessageBox.Cancel)
+        box.setDefaultButton(replace)
+        box.exec_()
+        clicked = box.clickedButton()
+        if clicked is replace:
+            return DUPLICATE_REPLACE
+        if clicked is add:
+            return DUPLICATE_ADD
+        return DUPLICATE_CANCEL
+
+    def _write_entry(self, folder: Path, name: str, **kwargs) -> Exception | None:
+        """add_to_library in a background thread; waits for it with the events
+        running (the dialog says it is busy, its buttons are off). Sets
+        self.added; returns the error (OSError, ValueError, ImportError) or None."""
+        outcome: dict = {}
+        loop = QEventLoop()
+        worker = create_worker(
+            add_to_library,
+            self.result,
+            folder,
+            name,
+            **kwargs,
+            _start_thread=False,
+            _ignore_errors=True,  # returned below
+        )
+        worker.returned.connect(lambda path: outcome.update(path=path))
+        worker.errored.connect(lambda e: outcome.update(error=e))
+        worker.finished.connect(loop.quit)
+        self._set_busy(True)
+        try:
+            worker.start()
+            loop.exec_()
+        finally:
+            self._set_busy(False)
+        error = outcome.get("error")
+        if error is not None and not isinstance(
+            error, (OSError, ValueError, ImportError)
+        ):
+            error = RuntimeError(f"{type(error).__name__}: {error}")
+        if error is None:
+            self.added = outcome.get("path")
+        return error
+
+    def _set_busy(self, busy: bool) -> None:
+        self.busy = busy
+        for button in (self.library_button, self.save_button):
+            button.setEnabled(not busy)
+        self.library_button.setText(
+            "Adding to library..." if busy else "Add to library..."
+        )
+        if busy:
+            QApplication.setOverrideCursor(Qt.BusyCursor)
+        else:
+            QApplication.restoreOverrideCursor()
 
 
 # ----------------------------------------------------------------- entry

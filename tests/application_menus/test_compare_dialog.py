@@ -3,6 +3,7 @@ written to tmp_path, the corrected version the tracks loaded in the viewer."""
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import numpy as np
@@ -404,3 +405,210 @@ def test_summary_shows_the_warnings(qtbot, tmp_path):
     qtbot.addWidget(dialog)
     text = dialog.info.text()
     assert "Warning: 5 node ids are in different frames" in text
+
+
+# ------------------------------------------------------------------ frame window
+
+
+def _compare_now(make_napari_viewer, qtbot, tmp_path, monkeypatch, frames=None):
+    from napari_track_edit.proofreading.geff_meta import set_frame_window
+
+    geff = _write_geff(_tracks(), tmp_path / "original")
+    corrected = _corrected()
+    set_frame_window(corrected, frames)
+    viewer, session, parent = _setup(make_napari_viewer, qtbot, corrected)
+    _pick(monkeypatch, geff)
+    open_compare_dialog(parent, viewer, session)
+    job = _wait(qtbot, parent)
+    qtbot.addWidget(job.summary_dialog)
+    return job, session
+
+
+def test_counts_in_the_frame_window(
+    make_napari_viewer, qtbot, tmp_path, monkeypatch, messages
+):
+    """The loaded tracks' frames to proofread: the cut 3 -> 4 and the relink into
+    14 (frame 3) are outside frames 0-2."""
+    job, _ = _compare_now(make_napari_viewer, qtbot, tmp_path, monkeypatch, (0, 2))
+    dialog = job.summary_dialog
+    assert job.frames == (0, 2) and dialog.result.frames == (0, 2)
+    assert dialog.count("relinked") == dialog.count("unlinked") == 0
+    assert dialog.count("nodes_kept") == 9  # 3 tracks x frames 0-2
+    text = dialog.info.text()
+    assert "frames to proofread, 0–2" in text and "9 nodes outside" in text
+    assert messages == []
+
+
+def test_counts_whole_movie(make_napari_viewer, qtbot, tmp_path, monkeypatch):
+    job, _ = _compare_now(make_napari_viewer, qtbot, tmp_path, monkeypatch)
+    dialog = job.summary_dialog
+    assert job.frames is None and dialog.count("relinked") == 1
+    assert "corrected version's frames 0–5." in dialog.info.text()
+
+
+# ------------------------------------------------------------------ library
+
+
+def _answer_add_dialog(monkeypatch, folder=None, name=None, accept=True) -> list:
+    """Make AddToLibraryDialog.exec_ fill in folder and name (None: keep what it
+    offers) and accept (or cancel); returns the (folder, name) offered."""
+    from qtpy.QtWidgets import QDialog
+
+    offered: list = []
+
+    def exec_(dialog):
+        offered.append((dialog.folder.text(), dialog.name.text()))
+        if folder is not None:
+            dialog.folder.setText(str(folder))
+        if name is not None:
+            dialog.name.setText(name)
+        return QDialog.Accepted if accept else QDialog.Rejected
+
+    monkeypatch.setattr(compare_dialog.AddToLibraryDialog, "exec_", exec_)
+    return offered
+
+
+def test_add_to_library(make_napari_viewer, qtbot, tmp_path, monkeypatch, messages):
+    from napari_track_edit.proofreading.tuning import load_library
+
+    job, session = _compare_now(
+        make_napari_viewer, qtbot, tmp_path, monkeypatch, (1, 4)
+    )
+    dialog = job.summary_dialog
+    assert dialog.default_name() == "original"  # the geff's folder
+    folder = tmp_path / "library"
+    # the button asks for the folder (none remembered yet) and the name
+    assert session.library_folder == ""
+    offered = _answer_add_dialog(monkeypatch, folder, "Pos 7")
+    dialog.library_button.click()
+    assert offered == [("", "original")]
+    assert dialog.added == folder / "Pos 7"
+    assert messages[-1][0] == "information"
+    # the folder is remembered in the user's defaults
+    assert session.library_folder == str(folder)
+    session.save_defaults()
+    from napari_track_edit.proofreading.user_defaults import read_user_defaults
+
+    assert read_user_defaults()[0]["tuning_library"] == str(folder)
+    entry = load_library(folder).entries[0]
+    assert entry.frames == (1, 4)
+    assert entry.meta["frames_source"] == compare_dialog.FRAMES_OF_TRACKS
+    assert entry.meta["voxel_size"] == [1.0, 1.0]
+    assert entry.meta["score_settings"]["window"] == session.settings.window
+    assert entry.meta["review_settings"] is not None
+    assert entry.meta["original"].endswith("tracks.geff")
+    # tracks not loaded from a geff
+    assert entry.meta["corrected"] == compare_dialog.LOADED_IN_NAPARI
+    assert entry.meta["summary"] == dialog.result.summary()
+    assert len(entry.original.node_ids) == 18
+    # the name exists: replace only when confirmed
+    answers = [QMessageBox.No]
+    monkeypatch.setattr(
+        QMessageBox, "question", staticmethod(lambda *a, **k: answers[-1])
+    )
+    stamp = (folder / "Pos 7" / "comparison.json").stat().st_mtime_ns
+    assert dialog.add_to_library(folder, "Pos 7") is None
+    assert (folder / "Pos 7" / "comparison.json").stat().st_mtime_ns == stamp
+    answers.append(QMessageBox.Yes)
+    assert dialog.add_to_library(folder, "Pos 7") == folder / "Pos 7"
+    # cancelled: nothing written
+    offered = _answer_add_dialog(monkeypatch, accept=False)
+    assert dialog.add_to_library() is None
+    assert offered == [(str(folder), "original")]  # the remembered folder
+    assert load_library(folder).names == ("Pos 7",)
+    # an unusable name: a warning
+    assert dialog.add_to_library(folder, " .. ") is None
+    assert messages[-1][0] == "warning"
+    # the same movie (same original) under another name: asked
+    answers_dup: list = []
+
+    def ask(same):
+        answers_dup.append(list(same))
+        return choice[0]
+
+    monkeypatch.setattr(dialog, "ask_duplicate", ask)
+    choice = [compare_dialog.DUPLICATE_CANCEL]
+    assert dialog.add_to_library(folder, "Pos 7 again") is None
+    assert answers_dup == [["Pos 7"]]
+    assert load_library(folder).names == ("Pos 7",)
+    choice = [compare_dialog.DUPLICATE_ADD]
+    assert dialog.add_to_library(folder, "Pos 7 again") == folder / "Pos 7 again"
+    assert load_library(folder).names == ("Pos 7", "Pos 7 again")
+    choice = [compare_dialog.DUPLICATE_REPLACE]  # replaces both older entries
+    assert dialog.add_to_library(folder, "Pos 7 new") == folder / "Pos 7 new"
+    assert answers_dup[-1] == ["Pos 7", "Pos 7 again"]
+    assert load_library(folder).names == ("Pos 7 new",)
+
+
+def test_add_dialog_offers_the_remembered_folder(qtbot, tmp_path, monkeypatch):
+    """AddToLibraryDialog: the folder offered, Choose... and the Add button."""
+    from napari_track_edit.application_menus.compare_dialog import (
+        AddToLibraryDialog,
+    )
+
+    dialog = AddToLibraryDialog(str(tmp_path / "lib"), "Pos 7")
+    qtbot.addWidget(dialog)
+    assert dialog.values() == (str(tmp_path / "lib"), "Pos 7")
+    assert dialog.ok_button.isEnabled()
+    asked = _pick(monkeypatch, tmp_path / "other")
+    dialog.browse.click()
+    assert asked[0][2] == str(tmp_path / "lib")  # starts in the remembered one
+    assert dialog.values()[0] == str(tmp_path / "other")
+    dialog.name.setText("  ")
+    assert not dialog.ok_button.isEnabled()
+    empty = AddToLibraryDialog("", "x")
+    qtbot.addWidget(empty)
+    assert not empty.ok_button.isEnabled()
+
+
+def test_corrected_path_and_window_of_the_original(
+    make_napari_viewer, qtbot, tmp_path, monkeypatch, messages
+):
+    """The corrected geff's path when the tracks came from (or went to) one, and its
+    name as the entry's default name; the original geff's window is not used when
+    the loaded tracks have none (the whole movie)."""
+    from napari_track_edit.proofreading.geff_meta import (
+        set_geff_path,
+        write_frame_window,
+    )
+
+    geff = _write_geff(_tracks(), tmp_path / "original")
+    write_frame_window(geff, (0, 2))
+    corrected = _corrected()
+    set_geff_path(corrected, tmp_path / "corrected.geff")
+    viewer, session, parent = _setup(make_napari_viewer, qtbot, corrected)
+    _pick(monkeypatch, geff)
+    open_compare_dialog(parent, viewer, session)
+    job = _wait(qtbot, parent)
+    qtbot.addWidget(job.summary_dialog)
+    assert job.frames is None
+    assert job.frames_source == compare_dialog.NO_FRAMES
+    assert "frames to proofread" not in job.summary_dialog.info.text()
+    assert job.record["corrected_path"] == str(tmp_path / "corrected.geff")
+    assert job.summary_dialog.default_name() == "corrected"
+    folder = tmp_path / "library"
+    assert job.summary_dialog.add_to_library(folder, "m") == folder / "m"
+    meta = json.loads((folder / "m" / "comparison.json").read_text("utf-8"))
+    assert meta["corrected"] == str(tmp_path / "corrected.geff")
+    assert meta["frames"] is None
+
+
+def test_frames_to_compare(tmp_path):
+    from napari_track_edit.application_menus.compare_dialog import (
+        FRAMES_OF_TRACKS,
+        NO_FRAMES,
+        frames_to_compare,
+    )
+    from napari_track_edit.proofreading.geff_meta import (
+        set_frame_window,
+        write_frame_window,
+    )
+
+    geff = _write_geff(_tracks(), tmp_path / "original")
+    corrected = _corrected()
+    assert frames_to_compare(corrected) == (None, NO_FRAMES)
+    # the original's window is not used
+    write_frame_window(geff, (1, 3))
+    assert frames_to_compare(corrected) == (None, NO_FRAMES)
+    set_frame_window(corrected, (2, 4))
+    assert frames_to_compare(corrected) == ((2, 4), FRAMES_OF_TRACKS)

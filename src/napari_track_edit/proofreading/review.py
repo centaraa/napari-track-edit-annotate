@@ -29,6 +29,15 @@ Some lists group differently, or are not one score per link:
 Every link is in at most one item of a list. Every list is sorted worst first, ties
 by the first frame, then by the first node id (see sort_items), so that the order
 does not depend on the order of the snapshot's nodes or links.
+
+Frame window: the scores are computed over the whole movie (the comparisons with
+neighbouring links need the frames around), but a list can be limited to the frames
+to proofread (``frames=(first, last)``, both included; see proofreading.geff_meta).
+An item is listed when at least one of its links' TARGET frames is inside, and then
+with all its links (an item partly inside is kept whole); a node-level item (a start
+or end, a segment of one node) when its node's frame is inside; a "Segment size"
+item when any node of the segment is inside. Items are picked after the links are
+grouped, so the window never splits an item.
 """
 
 from __future__ import annotations
@@ -115,6 +124,61 @@ REVIEW_KEYS = {
     END_KIND: END_REVIEWED,
     SEGMENT_KIND: NODE_REVIEWED,
 }
+
+
+def in_frames(times, frames: tuple[int, int] | None) -> np.ndarray:
+    """Which frames lie inside the window (both ends included); all of them when
+    ``frames`` is None (the whole movie)."""
+    times = np.asarray(times)
+    if frames is None:
+        return np.ones(times.shape, dtype=bool)
+    first, last = frames
+    return (times >= first) & (times <= last)
+
+
+def link_target_times(snapshot: TracksSnapshot, edges: np.ndarray) -> np.ndarray:
+    """(E,) frame of the target of each (source, target) link; -1 for a target that
+    is not in the snapshot."""
+    edges = np.asarray(edges, dtype=np.int64).reshape(-1, 2)
+    if np.array_equal(edges, snapshot.edges):
+        return snapshot.times[snapshot.target_rows]
+    rows = snapshot.rows_of(edges[:, 1])
+    times = np.full(len(edges), -1, dtype=np.int64)
+    found = rows >= 0
+    times[found] = snapshot.times[rows[found]]
+    return times
+
+
+def items_in_frames(
+    snapshot: TracksSnapshot, items: list[ReviewItem], frames: tuple[int, int] | None
+) -> list[ReviewItem]:
+    """The link items with a link whose target is inside the window, in order (one
+    lookup for all their links)."""
+    if frames is None or not items:
+        return items
+    targets = np.fromiter((t for item in items for _, t in item.links), dtype=np.int64)
+    rows = snapshot.rows_of(targets)
+    inside = np.zeros(len(targets), dtype=bool)
+    found = rows >= 0
+    inside[found] = in_frames(snapshot.times[rows[found]], frames)
+    offsets = np.cumsum([0] + [len(item.links) for item in items])
+    keep = [
+        bool(inside[a:b].any())
+        for a, b in zip(offsets[:-1].tolist(), offsets[1:].tolist(), strict=True)
+    ]
+    return [item for item, k in zip(items, keep, strict=True) if k]
+
+
+def segments_in_frames(segments, times, frames: tuple[int, int] | None) -> np.ndarray:
+    """(S,) whether any node of each segment (lifecycle.Segments, rows of the
+    snapshot whose ``times`` are given) lies inside the window."""
+    n_segments = len(segments.ids)
+    if frames is None:
+        return np.ones(n_segments, dtype=bool)
+    inside = np.zeros(n_segments, dtype=bool)
+    rows = np.flatnonzero(in_frames(times, frames))
+    inside[segments.segment_index[rows]] = True
+    return inside
 
 
 def direction_of(feature: str) -> str:
@@ -347,6 +411,7 @@ def review_items(
     max_gap: int = 1,
     direction: str | None = None,
     settings: ReviewSettings | None = None,
+    frames: tuple[int, int] | None = None,
 ) -> list[ReviewItem]:
     """The items of one list: links whose ``feature`` is on its bad side of
     ``threshold``, grouped per segment (or as described in the module docstring).
@@ -370,6 +435,9 @@ def review_items(
         direction: "above", "below" or "both"; None: the feature's own
             (direction_of).
         settings: Of the lists built from several scores; None: the defaults.
+        frames: The frames to proofread, (first, last) both included: only items
+            with a link whose target frame is inside (see the module docstring);
+            None: the whole movie.
 
     Returns:
         The items, worst first (highest score, lowest for a "below" score).
@@ -377,17 +445,17 @@ def review_items(
     settings = settings or ReviewSettings()
     direction = direction or direction_of(feature)
     if feature == SWAP:
-        return _swap_items(snapshot, scores, threshold)
+        return _swap_items(snapshot, scores, threshold, frames)
     if feature == LIFECYCLE:
-        return lifecycle_items(snapshot, scores, threshold, settings)
+        return lifecycle_items(snapshot, scores, threshold, settings, frames)
     if feature == CASCADE:
-        return cascade_items(snapshot, threshold)
+        return cascade_items(snapshot, threshold, frames)
     if feature == SUSPICIOUS:
-        return suspicious_division_items(snapshot, scores, threshold, settings)
+        return suspicious_division_items(snapshot, scores, threshold, settings, frames)
     if feature == MISSED_DIVISION:
-        return missed_division_items(snapshot, scores, threshold, settings)
+        return missed_division_items(snapshot, scores, threshold, settings, frames)
     if feature == TRACK_SIZE:
-        return segment_size_items(snapshot, scores, threshold, direction)
+        return segment_size_items(snapshot, scores, threshold, direction, frames)
     values = scores.values[feature]
     picked = np.flatnonzero(exceeds(values, threshold, direction))
     if len(picked) == 0:
@@ -440,6 +508,10 @@ def review_items(
     # worst first, then by the first frame and the first node (see sort_items)
     severity = -score if direction == BELOW else score
     ranked = np.lexsort((sources[first], t_first, -severity))
+    if frames is not None:
+        # groups with a link whose target is inside the window, kept whole
+        inside = np.logical_or.reduceat(in_frames(target_times[order], frames), starts)
+        ranked = ranked[inside[ranked]]
 
     pairs = list(zip(sources[order].tolist(), targets[order].tolist(), strict=True))
     target_tracks = tracks_of_targets[order].tolist() if per_division else None
@@ -468,10 +540,13 @@ def review_items(
 
 
 def _swap_items(
-    snapshot: TracksSnapshot, scores: LinkScores, threshold: float
+    snapshot: TracksSnapshot,
+    scores: LinkScores,
+    threshold: float,
+    frames: tuple[int, int] | None = None,
 ) -> list[ReviewItem]:
     """One item per pair of segments and stretch of consecutive frames, both
-    tracks."""
+    tracks (with a link whose target is inside ``frames``)."""
 
     def pair(event: SwapEvent) -> tuple:
         return event.segments or event.track_ids
@@ -507,7 +582,7 @@ def _swap_items(
                 context_nodes=nodes,
             )
         )
-    return sort_items(items)
+    return sort_items(items_in_frames(snapshot, items, frames))
 
 
 # ---------------------------------------------------------------- segment size
@@ -535,18 +610,23 @@ def segment_size_items(
     scores: LinkScores,
     threshold: float,
     direction: str = BOTH,
+    frames: tuple[int, int] | None = None,
 ) -> list[ReviewItem]:
     """ "Segment size": one item per segment whose qc_track_size is on the bad side
     of the threshold, with all links of the segment (TracksSnapshot.link_segments);
     a segment without links of its own (one node) is an item about its node, which
     records the node's degrees (ReviewItem.degrees): the node can have links of
-    other segments, e.g. a root that divides at once, or a merge node."""
+    other segments, e.g. a root that divides at once, or a merge node. With
+    ``frames``: only segments with a node inside the window."""
     sizes = _segment_sizes(snapshot, scores)
     if sizes is None or len(sizes.segments.ids) == 0:
         return []
     seg = sizes.segments
     value = sizes.segment_track_size
-    picked = np.flatnonzero(exceeds(value, threshold, direction))
+    picked = exceeds(value, threshold, direction)
+    if frames is not None:
+        picked &= segments_in_frames(seg, snapshot.times, frames)
+    picked = np.flatnonzero(picked)
     if len(picked) == 0:
         return []
     # links of the picked segments, grouped by segment, by time
@@ -609,10 +689,15 @@ def _other_tracks(snapshot: TracksSnapshot, nodes, track: int) -> tuple[int, ...
     )
 
 
-def cascade_items(snapshot: TracksSnapshot, threshold: float) -> list[ReviewItem]:
+def cascade_items(
+    snapshot: TracksSnapshot,
+    threshold: float,
+    frames: tuple[int, int] | None = None,
+) -> list[ReviewItem]:
     """ "Short division cascades": one item per cascade of divisions less than
     ``threshold`` frames apart (see divisions.short_cascades); the item's score is
-    its shortest cycle length, in frames."""
+    its shortest cycle length, in frames. With ``frames``: only cascades with a
+    link whose target is inside the window."""
     items = []
     for cascade in short_cascades(snapshot, max_frames=threshold):
         first = int(snapshot.rows_of([cascade.divisions[0]])[0])
@@ -634,7 +719,7 @@ def cascade_items(snapshot: TracksSnapshot, threshold: float) -> list[ReviewItem
                 ),
             )
         )
-    return sort_items(items)
+    return sort_items(items_in_frames(snapshot, items, frames))
 
 
 def _ratio(a: np.ndarray, b) -> np.ndarray:
@@ -647,6 +732,7 @@ def suspicious_division_items(
     scores: LinkScores,
     threshold: float,
     settings: ReviewSettings | None = None,
+    frames: tuple[int, int] | None = None,
 ) -> list[ReviewItem]:
     """ "Suspicious divisions": one item per division (all its links) that breaks
     at least one rule:
@@ -659,7 +745,8 @@ def suspicious_division_items(
     Score = number of rules broken + the largest ratio of a value to its rule's
     threshold (threshold / value for the separation), so at least 2 for every
     division listed. Listed when the score is at least ``threshold``; the note
-    names the rules broken.
+    names the rules broken. With ``frames``: only divisions with a daughter inside
+    the window.
     """
     s = settings or ReviewSettings()
     div = np.flatnonzero(snapshot.n_children[snapshot.source_rows] >= 2)
@@ -697,7 +784,13 @@ def suspicious_division_items(
     n_fired = fired.sum(axis=1)
     largest = np.where(fired, ratios, -np.inf).max(axis=1)
     score = n_fired + largest
-    picked = np.flatnonzero((n_fired >= 1) & (score >= threshold))
+    picked = (n_fired >= 1) & (score >= threshold)
+    if frames is not None:
+        inside = np.zeros(m, dtype=bool)
+        daughters_inside = in_frames(snapshot.times[snapshot.target_rows[div]], frames)
+        inside[group[daughters_inside]] = True
+        picked &= inside
+    picked = np.flatnonzero(picked)
     items = []
     for d in picked.tolist():
         own = div[group == d]
@@ -746,16 +839,20 @@ def missed_division_items(
     scores: LinkScores,
     threshold: float,
     settings: ReviewSettings | None = None,
+    frames: tuple[int, int] | None = None,
 ) -> list[ReviewItem]:
     """ "Possible missed divisions": a continuation link whose qc_size_ratio is
     below ``threshold`` (log2: the nucleus shrinks) with a track start (a node
     without parent) within ``missed_radius`` diameters of its target, in the
     target's frame or the next: the start could be the second daughter. One item
-    per link, the starts as context; score = the size ratio (lowest first)."""
+    per link, the starts as context; score = the size ratio (lowest first). With
+    ``frames``: only links whose target is inside the window."""
     s = settings or ReviewSettings()
     ratio = _aligned(snapshot, scores, SIZE_RATIO)
     links = np.flatnonzero(
-        (snapshot.link_kinds == CONTINUATION) & exceeds(ratio, threshold, BELOW)
+        (snapshot.link_kinds == CONTINUATION)
+        & exceeds(ratio, threshold, BELOW)
+        & in_frames(snapshot.times[snapshot.target_rows], frames)
     )
     if len(links) == 0 or not (snapshot.n_parents == 0).any():
         return []
@@ -772,9 +869,9 @@ def missed_division_items(
     roots = np.flatnonzero(snapshot.n_parents == 0)
     pair_link, pair_row = [], []
     for gap in (0, 1):
-        frames = times[roots] - gap  # the target's frame
+        at = times[roots] - gap  # the target's frame
         found_root, found_row = snapshot.rows_near(
-            positions[roots], frames, s.missed_radius * snapshot.diameters_at(frames)
+            positions[roots], at, s.missed_radius * snapshot.diameters_at(at)
         )
         found_link = link_of_row[found_row]
         keep = (found_link >= 0) & (found_row != roots[found_root])
@@ -840,11 +937,13 @@ def lifecycle_items(
     scores: LinkScores | None,
     threshold: float,
     settings: ReviewSettings | None = None,
+    frames: tuple[int, int] | None = None,
 ) -> list[ReviewItem]:
     """ "Track starts and ends": one node-level item per start or end in mid-movie
     (see lifecycle.starts_and_ends) of a segment at least ``threshold`` frames
     long, with the nodes that could continue it as context; score = the segment's
-    length, longest first."""
+    length, longest first. With ``frames``: only starts and ends whose node is
+    inside the window ("mid-movie" still refers to the whole movie)."""
     s = settings or ReviewSettings()
     segments = None
     sizes = None if scores is None else scores.segment_sizes
@@ -872,15 +971,15 @@ def lifecycle_items(
     tracks = snapshot.track_ids[found.rows].tolist()
     nodes = found.node_ids.tolist()
     kinds = [KIND_NAMES[k] for k in found.kinds.tolist()]
-    frames = found.times.tolist()
+    times = found.times.tolist()
     lengths = found.lengths.tolist()
     borders = found.border.tolist()
     notes = found.descriptions()
     cand_ids = found.cand_node_ids.tolist()
     offsets = found.offsets.tolist()
     items = []
-    for i in range(len(found)):
-        t, kind, node = frames[i], kinds[i], nodes[i]
+    for i in np.flatnonzero(in_frames(found.times, frames)).tolist():
+        t, kind, node = times[i], kinds[i], nodes[i]
         if kind == START_KIND:
             time_range = (max(t - s.gap_frames, t_first), t)
         else:

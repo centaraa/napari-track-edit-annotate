@@ -12,6 +12,14 @@ scores, the list and the links' edge attributes (only the links whose values
 changed), but not the nodes' qc_in_* columns. Those are written by a full scoring
 ("Score all links"), and only for each node's original link (qc_parent0), so that a
 link the user changed keeps the values of the original one.
+
+The settings are the user's defaults: read from the user config dir when the session
+is made and saved shortly after every change (see proofreading.user_defaults). A
+session saves only the values it changed, so two napari windows do not undo each
+other's saved changes; a save that fails is said once (defaults_save_failed).
+The frames to proofread are not: they belong to the shown tracks (the movie), kept
+with the Tracks object and in its geff (see proofreading.geff_meta); the lists and
+the histograms show only that window, the scores are computed over the whole movie.
 """
 
 from __future__ import annotations
@@ -34,40 +42,29 @@ from napari_track_edit.proofreading import (
     ScoringStopped,
     TracksSnapshot,
     compute_link_scores,
+    user_defaults,
 )
-from napari_track_edit.proofreading.divisions import (
-    CASCADE,
-    CASCADE_MESSAGE,
-    DIV_CHILDREN,
-    DIV_CYCLE,
-    DIV_SEP_MAX,
-    DIV_SEP_MIN,
-    DIV_SIZE_ASYM,
-    DIV_SIZE_SUM,
-    SKIP,
+from napari_track_edit.proofreading.geff_meta import (
+    get_frame_window,
+    parse_frame_window,
+    set_frame_window,
 )
-from napari_track_edit.proofreading.review import (
-    ABOVE,
-    BELOW,
-    BOTH,
-    LIFECYCLE,
-    MISSED_DIVISION,
-    SUSPICIOUS,
-    ReviewSettings,
+from napari_track_edit.proofreading.review import ReviewSettings
+
+# How the scores are shown and their default thresholds live without Qt (for the
+# command lines and the tuning); re-exported here, where the tabs import them.
+from napari_track_edit.proofreading.score_info import (  # noqa: F401
+    DEFAULT_DIAMETER,
+    DEFAULT_VOXEL_SIZE,
+    LIST_KEYS,
+    SCORE_INFO,
+    SWITCH_NAMES,
+    THRESHOLD_RANGE,
+    WINDOW_PLACEHOLDER,
+    ScoreInfo,
+    default_thresholds,
 )
-from napari_track_edit.proofreading.scores import (
-    AMBIGUITY,
-    REL_STEP,
-    REL_STEP_Z,
-    SCORE,
-    SIZE_RATIO,
-    SIZE_VS_SEGMENT,
-    SIZE_Z,
-    STEP,
-    STEP_Z,
-    SWAP,
-    TRACK_SIZE,
-)
+from napari_track_edit.proofreading.scores import SCORE
 from napari_track_edit.proofreading.snapshot import (
     diameters_from_sizes,
     positions_axes_scale,
@@ -83,352 +80,8 @@ from napari_track_edit.proofreading.storage import (
     write_node_scores,
 )
 
-#: Voxel size (µm) assumed when the tracks have none: z, y, x (2D: y, x).
-DEFAULT_VOXEL_SIZE = (1.0, 0.26, 0.26)
-#: Nucleus diameter (µm) used when the tracks have no node sizes to measure it from.
-DEFAULT_DIAMETER = 10.0
-#: Smallest and largest list threshold (the threshold box and the histogram lines),
-#: unless a ScoreInfo narrows it (ScoreInfo.threshold_spec).
-THRESHOLD_RANGE = (-1000.0, 1000.0)
-#: Placeholder in ScoreInfo.tooltip for the segment-size window setting.
-WINDOW_PLACEHOLDER = "{window}"
-
-
-@dataclasses.dataclass(frozen=True)
-class ScoreInfo:
-    """How a score (or a list built from several) is shown: its label, unit,
-    default list threshold and which side of the threshold is bad."""
-
-    label: str
-    unit: str
-    threshold: float
-    #: Histogram range shown in the settings tab (values outside are clipped);
-    #: None: no histogram (lists that are not one score per link).
-    hist_range: tuple[float, float] | None
-    #: What the score is, with its qc_* key (tooltips).
-    tooltip: str = ""
-    #: The bad side: "above" (high values are listed), "below" (low values), or
-    #: "both" (|value| at or above the threshold). See proofreading.review.
-    direction: str = ABOVE
-    #: Offered in the "List by" box; False: histogram (and classifier input) only.
-    listed: bool = True
-    #: The threshold boxes of both tabs: (minimum, maximum, step, decimals); None:
-    #: see threshold_spec.
-    spin: tuple[float, float, float, int] | None = None
-    #: What the histogram counts, one value each: "links", "divisions" (the
-    #: per-division features, the same on each division link) or "segments".
-    counts: str = "links"
-    #: The score switch of ScoreSettings the values need (None: always computed);
-    #: with it off, the list says so instead of "nothing listed".
-    switch: tuple[str, ...] = ()
-
-    @property
-    def threshold_spec(self) -> tuple[float, float, float, int]:
-        """(minimum, maximum, step, decimals) of the list threshold, the same in
-        both tabs: "|value| at least" thresholds start at 0 (a negative one would
-        list everything), thresholds in frames are whole numbers."""
-        if self.spin is not None:
-            return self.spin
-        low, high = THRESHOLD_RANGE
-        if self.direction == BOTH:
-            low = 0.0
-        if self.unit == "frames":
-            return (max(low, 0.0), high, 1.0, 0)
-        return (low, high, 0.5, 2)
-
-    def clamp(self, value: float) -> float:
-        """A threshold within threshold_spec's range, with its decimals."""
-        low, high, _step, decimals = self.threshold_spec
-        return round(float(min(max(value, low), high)), decimals)
-
-    @property
-    def comparison(self) -> str:
-        """How the list compares with the threshold, for labels: "at least",
-        "below" or "|value| at least"."""
-        return {BELOW: "below", BOTH: "|value| at least"}.get(
-            self.direction, "at least"
-        )
-
-    @property
-    def direction_text(self) -> str:
-        """One sentence on the bad side, for tooltips."""
-        if self.direction == BELOW:
-            return "Low values are suspicious: listed below the threshold."
-        if self.direction == BOTH:
-            return (
-                "Values far from 0 on either side are suspicious: listed when "
-                "|value| is at least the threshold."
-            )
-        return "High values are suspicious: listed at or above the threshold."
-
-    @property
-    def full_tooltip(self) -> str:
-        """The tooltip and the direction (with the default segment-size window)."""
-        return self.tooltip_for(ScoreSettings().segment_size_window)
-
-    def tooltip_for(self, window: int) -> str:
-        """The tooltip and the direction, with this segment-size window."""
-        text = self.tooltip.replace(WINDOW_PLACEHOLDER, str(int(window)))
-        return f"{text} {self.direction_text}".strip()
-
-
-#: Every score the list can be built from, in the order shown; then the scores shown
-#: as histograms only (listed=False).
-SCORE_INFO: dict[str, ScoreInfo] = {
-    SCORE: ScoreInfo(
-        "Largest z-score",
-        "z",
-        3.0,
-        (-3.0, 15.0),
-        "The largest of the chosen z-scores: step length, size change and relative "
-        "step by default, see the Proofreading settings tab (qc_score).",
-    ),
-    STEP_Z: ScoreInfo(
-        "Step length z-score",
-        "z",
-        3.0,
-        (-3.0, 15.0),
-        "Robust z-score of the step length against the track's neighbouring links "
-        "(qc_step_z).",
-        switch=("step",),
-    ),
-    STEP: ScoreInfo(
-        "Step length",
-        "µm/frame",
-        10.0,
-        (0.0, 30.0),
-        "Distance per frame between the link's two nodes, in µm per frame "
-        "(qc_step). Division links are not listed.",
-        switch=("step",),
-    ),
-    SIZE_Z: ScoreInfo(
-        "Size change z-score",
-        "z",
-        3.0,
-        (-3.0, 15.0),
-        "Robust z-score of the |log2 size ratio| against the track's neighbouring "
-        "links (qc_size_z).",
-        switch=("size",),
-    ),
-    SIZE_RATIO: ScoreInfo(
-        "Size change",
-        "log2",
-        0.5,
-        (-2.0, 2.0),
-        "log2(size of the target / size of the source): 1 = doubled, -1 = halved "
-        "(qc_size_ratio). Division links are not listed.",
-        direction=BOTH,
-        switch=("size",),
-    ),
-    SWAP: ScoreInfo(
-        "Swap score",
-        "",
-        1.0,
-        (0.0, 3.0),
-        "Above 1: swapping the links of two neighbouring tracks would fit their "
-        "motion better (qc_swap).",
-        switch=("swap",),
-    ),
-    REL_STEP_Z: ScoreInfo(
-        "Relative step z-score",
-        "z",
-        3.0,
-        (-3.0, 15.0),
-        "Robust z-score of the relative step against the track's neighbouring links "
-        "(qc_rel_step_z).",
-        switch=("rel_step",),
-    ),
-    REL_STEP: ScoreInfo(
-        "Relative step",
-        "× diameter/frame",
-        1.0,
-        (0.0, 2.0),
-        "How fast the nucleus moves relative to the nuclei around it: the link's "
-        "motion minus their median motion (the local drift), in nucleus diameters "
-        "per frame (qc_rel_step). Links within a track only, no divisions.",
-        switch=("rel_step",),
-    ),
-    AMBIGUITY: ScoreInfo(
-        "Link ambiguity",
-        "",
-        2.0,
-        (0.0, 5.0),
-        "Distance to the linked node divided by the distance to the nearest other "
-        "node, forward and backward with the local drift; the larger of the two "
-        "(qc_ambiguity). Above 1: another node is nearer than the linked one. "
-        "Division links included.",
-        switch=("ambiguity",),
-    ),
-    TRACK_SIZE: ScoreInfo(
-        "Segment size (log2 vs frame)",
-        "log2",
-        1.5,
-        (-4.0, 4.0),
-        "How large a segment's nuclei are against the nuclei of their frames: the "
-        "median over the segment of log2(node size / median size of the nodes in "
-        f"frames t-{WINDOW_PLACEHOLDER} .. t+{WINDOW_PLACEHOLDER}, see the Proofreading "
-        "settings tab) (qc_track_size). A segment is a chain of links without "
-        "divisions or merges; e.g. -1.5: about a third of the usual size (a "
-        "fragment), +1.5: nearly three times (two nuclei as one). One item per "
-        "segment; a segment of one node is an item about that node ('Links "
-        "correct' marks it reviewed in qc_node_reviewed).",
-        direction=BOTH,
-        counts="segments",
-        switch=("segment_size",),
-    ),
-    LIFECYCLE: ScoreInfo(
-        "Track starts and ends",
-        "frames",
-        5.0,
-        None,
-        "Tracks that start or end in mid-movie, away from the border, with the "
-        "nodes nearby that could continue them. The threshold is the shortest "
-        "segment listed, in frames; the score is the segment's length (longer "
-        "first). One item per start or end: 'Node correct' marks the start "
-        "(qc_start_reviewed) or the end (qc_end_reviewed) of its node reviewed.",
-        spin=(1.0, 1000.0, 1.0, 0),
-    ),
-    SUSPICIOUS: ScoreInfo(
-        "Suspicious divisions",
-        "",
-        2.0,
-        None,
-        "Divisions that break at least one rule: daughters too close, daughter "
-        "sizes against the mother, an ambiguous division link (thresholds in the "
-        "Proofreading settings tab). Score = rules broken + the largest ratio of a "
-        "value to its rule's threshold, so every listed division scores at least 2; "
-        "the item names the rules broken. One item per division.",
-        spin=(0.0, 1000.0, 0.5, 2),
-        switch=("divisions",),
-    ),
-    DIV_SEP_MIN: ScoreInfo(
-        "Daughters too close",
-        "× diameter",
-        0.75,
-        (0.0, 5.0),
-        "Smallest distance between the daughters of a division, in nucleus "
-        "diameters (qc_div_sep_min); close daughters can be one nucleus split in "
-        "two. One item per division.",
-        direction=BELOW,
-        counts="divisions",
-        switch=("divisions",),
-    ),
-    DIV_SIZE_SUM: ScoreInfo(
-        "Daughter sizes vs mother",
-        "log2",
-        0.8,
-        (-2.0, 2.0),
-        "log2(sum of the daughters' sizes / the mother's size) (qc_div_size_sum): "
-        "about 0 for a division; far below, a daughter is missing or too small; far "
-        "above, a daughter is too large or not one. One item per division.",
-        direction=BOTH,
-        counts="divisions",
-        switch=("divisions",),
-    ),
-    CASCADE: ScoreInfo(
-        "Short division cascades",
-        "frames",
-        5.0,
-        None,
-        "Two divisions fewer than this many frames apart, the second in a "
-        f"daughter's lineage: {CASCADE_MESSAGE}. The score is the shortest cycle, "
-        "in frames. One item per cascade. Found from the links alone, also with "
-        "the division features switched off.",
-        direction=BELOW,
-        spin=(1.0, 1000.0, 1.0, 0),
-    ),
-    MISSED_DIVISION: ScoreInfo(
-        "Possible missed divisions",
-        "log2",
-        -0.5,
-        None,
-        "Links whose nucleus shrinks (qc_size_ratio below the threshold, log2) with "
-        "a track start next to the target, in its frame or the next (distance in "
-        "the Proofreading settings tab): the start could be the second daughter of "
-        "a division the tracking missed.",
-        direction=BELOW,
-        spin=(-10.0, 0.0, 0.1, 2),
-        switch=("size",),
-    ),
-    SIZE_VS_SEGMENT: ScoreInfo(
-        "Size vs segment",
-        "log2",
-        1.0,
-        (-3.0, 3.0),
-        "log2(size of the link's target / median size of its segment) "
-        "(qc_size_vs_segment). Classifier input.",
-        direction=BOTH,
-        listed=False,
-        switch=("segment_size",),
-    ),
-    DIV_SIZE_ASYM: ScoreInfo(
-        "Daughter size asymmetry",
-        "log2",
-        1.0,
-        (0.0, 3.0),
-        "log2(largest / smallest daughter size) of a division (qc_div_size_asym). "
-        "Classifier input.",
-        listed=False,
-        counts="divisions",
-        switch=("divisions",),
-    ),
-    DIV_SEP_MAX: ScoreInfo(
-        "Daughter separation (largest)",
-        "× diameter",
-        3.0,
-        (0.0, 6.0),
-        "Largest distance between the daughters of a division, in nucleus "
-        "diameters (qc_div_sep_max). Classifier input.",
-        listed=False,
-        counts="divisions",
-        switch=("divisions",),
-    ),
-    DIV_CYCLE: ScoreInfo(
-        "Cycle length",
-        "frames",
-        20.0,
-        (0.0, 200.0),
-        "Frames since the previous division of the mother's lineage "
-        "(qc_div_cycle); none after a track start or a merge. Classifier input.",
-        direction=BELOW,
-        listed=False,
-        counts="divisions",
-        switch=("divisions",),
-    ),
-    DIV_CHILDREN: ScoreInfo(
-        "Daughters per division",
-        "",
-        3.0,
-        (0.0, 5.0),
-        "Number of daughters of a division (qc_div_children). Classifier input.",
-        listed=False,
-        counts="divisions",
-        switch=("divisions",),
-    ),
-    SKIP: ScoreInfo(
-        "Skipped frames",
-        "frames",
-        1.0,
-        (0.0, 5.0),
-        "Frames a link skips, dt - 1 (qc_skip). Classifier input.",
-        listed=False,
-    ),
-}
-
-#: The "List by" options, in order.
-LIST_KEYS = tuple(key for key, info in SCORE_INFO.items() if info.listed)
-
-#: Names of the score switches (ScoreSettings fields) in the Proofreading settings
-#: tab, for messages.
-SWITCH_NAMES = {
-    "step": "Step length",
-    "size": "Size change",
-    "swap": "Swap score",
-    "rel_step": "Relative step",
-    "ambiguity": "Link ambiguity",
-    "segment_size": "Segment size",
-    "divisions": "Divisions",
-}
+#: Wait this long (ms) after the last change of a setting before saving the defaults.
+SAVE_DELAY = 500
 
 
 class ProofreadingSession(QObject):
@@ -452,6 +105,18 @@ class ProofreadingSession(QObject):
     tracks_changed = Signal()
     #: A setting of the lists built from several scores changed (ReviewSettings).
     review_settings_changed = Signal()
+    #: The frames to proofread changed, or other tracks are shown.
+    frame_window_changed = Signal()
+    #: All settings were replaced (the defaults were reset): show them again.
+    defaults_applied = Signal()
+    #: The settings could not be saved as the user's defaults (a message; emitted
+    #: once until a save succeeds again).
+    defaults_save_failed = Signal(str)
+    #: Another library of corrected movies was chosen (library_folder).
+    library_folder_changed = Signal()
+    #: The movies in the library may have changed (e.g. one was added to it), also
+    #: when the folder stayed the same (notify_library_changed): read it again.
+    library_contents_changed = Signal()
 
     @classmethod
     def get_instance(cls, viewer) -> ProofreadingSession:
@@ -478,8 +143,26 @@ class ProofreadingSession(QObject):
         self.diameter = DEFAULT_DIAMETER  # whole-movie median, the fallback
         self.diameter_window = 2
         self.live = True
-        self.thresholds = {key: info.threshold for key, info in SCORE_INFO.items()}
+        self.thresholds = default_thresholds()
         self.review_settings = ReviewSettings()
+        #: The voxel size the user entered last (saved; user_voxel can also come
+        #: from a geff's axes, see _update_tracks).
+        self.saved_voxel = list(DEFAULT_VOXEL_SIZE)
+        #: First and last frame of the shown tracks' nodes (None: no nodes).
+        self.movie_frames: tuple[int, int] | None = None
+        #: Why the saved defaults could not be used, or None.
+        self.defaults_message: str | None = None
+        #: The saved defaults as this session read or saved them last (see
+        #: user_defaults.flatten): a save writes only the values changed since.
+        self._synced: dict | None = None
+        #: The last save failed (said once, see defaults_save_failed).
+        self._save_failed = False
+        #: The library of corrected movies to tune the thresholds from (a folder;
+        #: "" for none), kept in the user's defaults.
+        self.library_folder = ""
+        #: The target of the threshold tuning (user_defaults.TuningTarget), kept in
+        #: the user's defaults.
+        self.tuning_target = user_defaults.TuningTarget()
 
         # results
         self.snapshot: TracksSnapshot | None = None
@@ -499,6 +182,8 @@ class ProofreadingSession(QObject):
         self._sizes: tuple[np.ndarray, np.ndarray, bool] | None = None
         # positions_in_world as chosen per Tracks object
         self._world_choice: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+        # the frames to proofread used last per Tracks object (last_frame_window)
+        self._last_windows: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
         self._units_tracks = None
         self._followed_tracks = None
         self._worker: FunctionWorker | None = None
@@ -507,7 +192,18 @@ class ProofreadingSession(QObject):
         self._rescore_timer.setSingleShot(True)
         self._rescore_timer.setInterval(300)
         self._rescore_timer.timeout.connect(self._rescore)
+        self._save_timer = QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.setInterval(SAVE_DELAY)
+        self._save_timer.timeout.connect(self.save_defaults)
 
+        self.load_defaults()
+        for signal in (
+            self.settings_changed,
+            self.thresholds_changed,
+            self.review_settings_changed,
+        ):
+            signal.connect(self._schedule_save)
         tracks_viewer.tracks_updated.connect(self._on_tracks_updated)
         # stop scoring and listening when the viewer closes
         window = getattr(getattr(viewer, "window", None), "_qt_window", None)
@@ -535,6 +231,7 @@ class ProofreadingSession(QObject):
 
     def set_voxel(self, index: int, value: float) -> None:
         """Set one value of the entered voxel size (index into z, y, x)."""
+        self.saved_voxel[index] = value
         if self.user_voxel[index] != value:
             self.user_voxel[index] = value
             self._update_diameters()
@@ -562,11 +259,21 @@ class ProofreadingSession(QObject):
         if getattr(self, name) != value:
             setattr(self, name, value)
             if name == "diameter":
-                # a typed diameter is kept when the voxel size changes
+                # a typed diameter is kept when the voxel size changes (it belongs
+                # to the shown tracks: not saved with the defaults)
                 self._diameter_typed = True
             elif name == "diameter_window":
                 self._update_diameters()
             self._settings_changed()
+
+    def set_live(self, on: bool) -> None:
+        """Score again after each edit (or not); saved with the defaults."""
+        if self.live != on:
+            self.live = on
+            self._schedule_save()
+            if on:
+                # catch up with edits made while live updates were off
+                self.schedule_rescore()
 
     def update_review_settings(self, **changes) -> None:
         """Change ReviewSettings fields (the lists only: no new scoring), e.g.
@@ -579,14 +286,23 @@ class ProofreadingSession(QObject):
     def set_threshold(self, key: str, value: float) -> None:
         """Set a list threshold, within its range and with its decimals
         (ScoreInfo.threshold_spec; THRESHOLD_RANGE for other keys)."""
-        info = SCORE_INFO.get(key)
-        if info is None:
-            low, high = THRESHOLD_RANGE
-            value = float(min(max(value, low), high))
-        else:
-            value = info.clamp(value)
-        if self.thresholds.get(key) != value:
-            self.thresholds[key] = value
+        self.set_thresholds({key: value})
+
+    def set_thresholds(self, values: dict[str, float]) -> None:
+        """Set several list thresholds at once (like set_threshold; one
+        thresholds_changed for all), e.g. the suggestions of the tuning."""
+        changed = False
+        for key, value in values.items():
+            info = SCORE_INFO.get(key)
+            if info is None:
+                low, high = THRESHOLD_RANGE
+                value = float(min(max(value, low), high))
+            else:
+                value = info.clamp(value)
+            if self.thresholds.get(key) != value:
+                self.thresholds[key] = value
+                changed = True
+        if changed:
             self.thresholds_changed.emit()
 
     def score_tooltip(self, key: str) -> str:
@@ -623,6 +339,193 @@ class ProofreadingSession(QObject):
         elif self.scores is not None:
             self._rescore_timer.start()
 
+    # ---------------------------------------------------------------- defaults
+
+    def defaults_dict(self) -> dict:
+        """The settings saved as the user's defaults (see user_defaults)."""
+        return {
+            "score_settings": user_defaults.dataclass_to_dict(self.settings),
+            "review_settings": user_defaults.dataclass_to_dict(self.review_settings),
+            "thresholds": dict(self.thresholds),
+            "voxel_size": [float(v) for v in self.saved_voxel],
+            "per_frame": bool(self.per_frame),
+            "diameter_window": int(self.diameter_window),
+            "live": bool(self.live),
+            user_defaults.LIBRARY_KEY: str(self.library_folder),
+            user_defaults.TARGET_KEY: self.tuning_target.as_dict(),
+        }
+
+    def apply_defaults(self, data: dict) -> list[str]:
+        """Take the settings from saved defaults: missing or invalid values keep
+        the built-in defaults, unknown keys are ignored (see
+        user_defaults.settings_from_defaults). Does not score again or emit
+        anything (see load_defaults, reset_to_defaults).
+
+        Returns:
+            The names of the values that were invalid.
+        """
+        saved = user_defaults.settings_from_defaults(data)
+        self.settings = saved.score_settings
+        self.review_settings = saved.review_settings
+        self.thresholds = dict(saved.thresholds)
+        self.saved_voxel = list(saved.voxel_size)
+        self.user_voxel = list(self.saved_voxel)
+        self.per_frame = saved.per_frame
+        self.live = saved.live
+        self.diameter_window = saved.diameter_window
+        self.library_folder = saved.library
+        self.tuning_target = saved.target
+        return saved.invalid
+
+    def load_defaults(self) -> None:
+        """Read the user's defaults (on making the session). Never fails: a file that
+        cannot be used gives the built-in defaults and defaults_message."""
+        data, message = user_defaults.read_user_defaults()
+        invalid = self.apply_defaults(data)
+        if invalid and message is None:
+            message = (
+                "Some saved proofreading settings were invalid and are back to their "
+                f"defaults: {', '.join(invalid)}."
+            )
+        self.defaults_message = message
+        # a file that could not be used, or with invalid values, is written whole
+        # with the next change
+        self._synced = None if message else user_defaults.flatten(self.defaults_dict())
+
+    def set_library_folder(self, folder) -> None:
+        """Remember the library of corrected movies (a folder; "" for none) in the
+        user's defaults (see proofreading.tuning)."""
+        folder = "" if not folder else str(folder)
+        if folder != self.library_folder:
+            self.library_folder = folder
+            self.library_folder_changed.emit()
+            self._schedule_save()
+
+    def notify_library_changed(self) -> None:
+        """Say that the movies in the library changed (e.g. "Add to library" in the
+        compare dialog): emits library_contents_changed, also when the folder is the
+        one remembered already."""
+        if not self._closed:
+            self.library_contents_changed.emit()
+
+    def set_tuning_target(self, target: user_defaults.TuningTarget) -> None:
+        """Remember the tuning target in the user's defaults."""
+        if target != self.tuning_target:
+            self.tuning_target = target
+            self._schedule_save()
+
+    def save_defaults(self, everything: bool = False) -> bool:
+        """Save the settings as the user's defaults now: the values changed since
+        they were read or saved last (other values in the file, e.g. saved by
+        another napari window, stay), or all of them.
+
+        Returns:
+            Whether the file was written (also when nothing changed).
+        """
+        self._save_timer.stop()
+        data = self.defaults_dict()
+        current = user_defaults.flatten(data)
+        if everything or self._synced is None:
+            changed = None
+        else:
+            changed = [
+                key
+                for key, value in current.items()
+                if key not in self._synced or self._synced[key] != value
+            ]
+            if not changed and user_defaults.settings_path().is_file():
+                return True
+        ok = user_defaults.update_user_defaults(data, changed)
+        if ok:
+            self._synced = current
+            self._save_failed = False
+        elif not self._save_failed:
+            self._save_failed = True
+            self.defaults_save_failed.emit(
+                "Your proofreading settings could not be saved as your defaults "
+                f"(in {user_defaults.settings_path().parent}); they are used until "
+                "napari closes."
+            )
+        return ok
+
+    def _schedule_save(self, *_args) -> None:
+        if not self._closed:
+            self._save_timer.start()
+
+    def reset_to_defaults(self) -> None:
+        """Every setting back to the built-in defaults (and saved so); the frames to
+        proofread, the library folder and the tuning target stay. Scores again
+        with them if there are scores."""
+        library, target = self.library_folder, self.tuning_target
+        self.apply_defaults({})
+        self.library_folder, self.tuning_target = library, target
+        axes_scale = None if self.tracks is None else positions_axes_scale(self.tracks)
+        if axes_scale is not None:
+            self.user_voxel[-len(axes_scale) :] = list(axes_scale)
+        self.diameter = DEFAULT_DIAMETER
+        self.measure_diameters()  # the measured median again, if there are sizes
+        self.defaults_message = None
+        self.defaults_applied.emit()
+        self.thresholds_changed.emit()
+        self.review_settings_changed.emit()
+        self._settings_changed()
+        self.save_defaults(everything=True)
+
+    # ---------------------------------------------------------------- frames
+
+    @property
+    def frame_window(self) -> tuple[int, int] | None:
+        """The frames to proofread of the shown tracks, (first, last) both included;
+        None: the whole movie."""
+        return get_frame_window(self.tracks)
+
+    def set_frame_window(self, frames: tuple[int, int] | None) -> None:
+        """Set the frames to proofread of the shown tracks (None: the whole movie).
+        Kept with the tracks and saved in their geff; only the lists change."""
+        tracks = self.tracks
+        if tracks is None:
+            return
+        frames = None if frames is None else parse_frame_window(frames)
+        old = get_frame_window(tracks)
+        if frames == old:
+            return
+        with contextlib.suppress(TypeError):
+            if frames is not None or old is not None:
+                self._last_windows[tracks] = frames or old
+        set_frame_window(tracks, frames)
+        self.frame_window_changed.emit()
+
+    def last_frame_window(self) -> tuple[int, int] | None:
+        """The frames to proofread used last for the shown tracks (also after
+        "Whole movie" was ticked), or None if they never had any."""
+        tracks = self.tracks
+        if tracks is None:
+            return None
+        frames = get_frame_window(tracks)
+        if frames is not None:
+            return frames
+        try:
+            return self._last_windows.get(tracks)
+        except TypeError:  # not weak-referenceable
+            return None
+
+    def frames_outside_movie(self) -> bool:
+        """Whether the frames to proofread hold no frame of the shown tracks' nodes
+        (the lists are then empty)."""
+        frames, movie = self.frame_window, self.movie_frames
+        return (
+            frames is not None
+            and movie is not None
+            and (frames[1] < movie[0] or frames[0] > movie[1])
+        )
+
+    def window_text(self) -> str:
+        """The frames to proofread, for labels."""
+        frames = self.frame_window
+        if frames is None:
+            return "whole movie"
+        return f"frames {frames[0]}–{frames[1]}"
+
     def measure_diameters(self, quiet: bool = True) -> None:
         """Read the nuclei's sizes from the tracks and measure the whole-movie median
         and the per-frame nucleus diameters ("Recompute"; also for other tracks).
@@ -631,12 +534,16 @@ class ProofreadingSession(QObject):
             quiet: Do not report the result (diameter_message).
         """
         self._sizes = None
+        self.movie_frames = None
         tracks = self.tracks
         if tracks is not None and len(tracks.graph_solution.node_ids()) > 0:
             time_key = tracks.features.time_key
             df = tracks.graph_solution.node_attrs(
                 attr_keys=[td.DEFAULT_ATTR_KEYS.NODE_ID, time_key]
             )
+            times = df[time_key].to_numpy()
+            if len(times):
+                self.movie_frames = (int(times.min()), int(times.max()))
             raw = raw_node_sizes(tracks, df[td.DEFAULT_ATTR_KEYS.NODE_ID].to_numpy())
             if raw is not None and np.any(np.isfinite(raw[0])):
                 self._sizes = (df[time_key].to_numpy(), raw[0], raw[1])
@@ -955,19 +862,24 @@ class ProofreadingSession(QObject):
                 world = self._world_choice.get(tracks, axes_scale is not None)
         self.positions_in_world = world
         self.measure_diameters()
+        if (
+            self.run_tracks is not None
+            and tracks is not self.run_tracks
+            and not self.running
+        ):
+            # the scores belong to the tracks shown before: drop them first, so that
+            # the lists are not built again with them for the new window
+            self.drop()
+            self.message.emit(
+                "Other tracks are shown. Press 'Score all links' to score them."
+            )
+        self.frame_window_changed.emit()
 
     def _on_tracks_updated(self, *_args) -> None:
         if self._closed:
             return
-        self._update_tracks()
-        if self.run_tracks is None:
-            return
-        if self.tracks is not self.run_tracks:
-            if not self.running:
-                self.drop()
-                self.message.emit(
-                    "Other tracks are shown. Press 'Score all links' to score them."
-                )
+        self._update_tracks()  # drops the scores of other tracks (not while scoring)
+        if self.run_tracks is None or self.tracks is not self.run_tracks:
             return
         if not self.running:
             self.schedule_rescore()
@@ -994,6 +906,8 @@ class ProofreadingSession(QObject):
         next check, and its result is dropped."""
         if self._closed:
             return
+        if self._save_timer.isActive():
+            self.save_defaults()  # a change made just before the viewer closed
         self._closed = True
         self._rescore_timer.stop()
         self._stop_event.set()

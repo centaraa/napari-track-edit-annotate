@@ -909,3 +909,75 @@ def test_save(original, corrected, tmp_path, suffix):
 def test_save_rejects_unknown_format(original, corrected, tmp_path):
     with pytest.raises(ValueError, match="parquet or .csv"):
         compare(original, corrected, features=False).save(tmp_path / "t.xlsx")
+
+
+# ------------------------------------------------------------ frame window
+
+
+def test_frame_window(original, corrected):
+    """in_window: nodes by their frame, links by their target's; the summary
+    counts only the window, unless asked not to."""
+    UserDeleteEdge(corrected, (2, 3))  # 3: frame 2
+    result = compare(original, corrected, frames=(3, 4))
+    nodes, links = result.nodes, result.links
+    assert result.frames == (3, 4) and result.window == (3, 4)
+    assert (nodes["in_window"] == (nodes["in_frame_range"] & (nodes["t"] >= 3))).all()
+    assert (
+        links["in_window"] == (links["in_frame_range"] & (links["t_target"] >= 3))
+    ).all()
+    assert not _link(result, 2, 3)["in_window"]
+    assert result.summary()["unlinked"] == 0
+    assert result.summary(in_window=False)["unlinked"] == 1
+    assert result.summary()["links_kept"] == int(
+        ((links["status"] == KEPT) & links["in_window"]).sum()
+    )
+    # the whole movie: in_window is in_frame_range
+    whole = compare(original, corrected)
+    assert whole.frames is None
+    assert (whole.nodes["in_window"] == whole.nodes["in_frame_range"]).all()
+    assert whole.summary()["unlinked"] == 1
+    # the versions are kept on the comparison
+    assert isinstance(whole.original, TracksSnapshot)
+    assert isinstance(whole.corrected, TracksSnapshot)
+
+
+def test_frame_window_outside_the_movie(original, corrected):
+    result = compare(original, corrected, frames=(50, 60))
+    assert not result.nodes["in_window"].any() and result.window is None
+    assert result.summary()["links_kept"] == 0
+
+
+def test_tables_without_in_window(original, corrected):
+    """Tables written before the frame window: in_frame_range is used."""
+    result = compare(original, corrected)
+    old = Comparison(
+        links=result.links.drop(columns="in_window"),
+        nodes=result.nodes.drop(columns="in_window"),
+    )
+    assert old.summary() == result.summary()
+    assert old.window == result.window
+
+
+@pytest.mark.parametrize("frames", [(3, 1), (1.5, 2), (1, 2, 3), (True, 2), "ab"])
+def test_bad_frames(original, corrected, frames):
+    with pytest.raises(ValueError):
+        compare(original, corrected, frames=frames)
+
+
+def test_check_and_stored_frames(tmp_path):
+    from funtracks.import_export import export_to_geff
+
+    from napari_track_edit.proofreading.compare import check_frames
+    from napari_track_edit.proofreading.geff_meta import (
+        read_frame_window as stored_frames,
+    )
+    from napari_track_edit.proofreading.geff_meta import write_frame_window
+
+    assert check_frames(None) is None
+    assert check_frames([2.0, 5]) == (2, 5)
+    export_to_geff(make_tracks(), tmp_path / "g")
+    geff = tmp_path / "g" / "tracks.geff"
+    assert stored_frames(geff) is None
+    write_frame_window(geff, (1, 3))
+    assert stored_frames(geff) == (1, 3)
+    assert stored_frames(tmp_path / "missing") is None

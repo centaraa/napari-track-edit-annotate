@@ -15,6 +15,9 @@ links: a start or end is "linked" once the start got a parent or the end a child
 number of parents or children differs from when it was listed; "node deleted" when
 the node is gone. "Node correct" marks the start (qc_start_reviewed), the end
 (qc_end_reviewed) or the node (qc_node_reviewed) reviewed, never the incoming link.
+
+Only the frames to proofread are listed (set in the Proofreading settings tab, shown
+here; see review.review_items for which items count as inside).
 """
 
 from __future__ import annotations
@@ -278,9 +281,12 @@ class ProofreadingWidget(QWidget):
         session.thresholds_changed.connect(self._sync_threshold)
         session.review_settings_changed.connect(self._on_review_settings_changed)
         session.settings_changed.connect(self._update_tooltips)
+        session.frame_window_changed.connect(self._on_frame_window_changed)
+        session.defaults_applied.connect(self._on_defaults_applied)
         self.tracks_viewer.tracks_updated.connect(self._on_tracks_updated)
         # a tab opened again shows the session's state
         self._on_running_changed(session.running)
+        self._update_window_label()
         if session.scores is not None:
             self._on_scores_changed(False)
         self._update_current()
@@ -316,6 +322,14 @@ class ProofreadingWidget(QWidget):
         pick_row.addWidget(self.threshold_label)
         pick_row.addWidget(self.threshold)
         layout.addLayout(pick_row)
+        self.window_label = QLabel("")
+        self.window_label.setToolTip(
+            "Only items in these frames are listed (an item with a link whose target "
+            "frame is inside; a start, end or segment of one node by its node's "
+            "frame). Set them in the Proofreading settings tab; they are saved with "
+            "the tracks."
+        )
+        layout.addWidget(self.window_label)
 
         buttons = QHBoxLayout()
         self.run_button = QPushButton("Score all links")
@@ -574,6 +588,7 @@ class ProofreadingWidget(QWidget):
             self.threshold.value(),
             direction=SCORE_INFO[key].direction,
             settings=self.session.review_settings,
+            frames=self.session.frame_window,
         )
         selected_links: set = set()
         position = self._history_position()
@@ -925,7 +940,13 @@ class ProofreadingWidget(QWidget):
                     "switched off in the Proofreading settings tab."
                 )
             else:
-                self.position_label.setText(NOTHING_LISTED)
+                frames = self.session.frame_window
+                self.position_label.setText(
+                    NOTHING_LISTED
+                    if frames is None
+                    else f"{NOTHING_LISTED} Only frames {frames[0]}–{frames[1]} are "
+                    "listed (Proofreading settings tab)."
+                )
             self.item_label.setText("")
             return
         if row is None:
@@ -956,10 +977,26 @@ class ProofreadingWidget(QWidget):
     # ---------------------------------------------------------------- selection
 
     def _on_live_toggled(self, on: bool) -> None:
-        self.session.live = on
-        if on:
-            # catch up with edits made while live updates were off
-            self.session.schedule_rescore()
+        self.session.set_live(on)
+
+    def _update_window_label(self) -> None:
+        self.window_label.setText(f"Frames to proofread: {self.session.window_text()}")
+
+    def _on_frame_window_changed(self) -> None:
+        """The frames to proofread changed (or other tracks are shown): list again,
+        from scratch (items done outside the new window are not kept)."""
+        self._update_window_label()
+        session = self.session
+        # not with scores of other tracks (a scoring still running for them)
+        if session.scores is not None and session.run_tracks is session.tracks:
+            self.update_review_list()
+            self._update_current()
+
+    def _on_defaults_applied(self) -> None:
+        """Show the session's settings again (e.g. after Reset to defaults)."""
+        self.live.blockSignals(True)
+        self.live.setChecked(self.session.live)
+        self.live.blockSignals(False)
 
     def toggle_selection(self, key: str) -> None:
         """Set a bool qc_* column on the selected nodes, or clear it if all have it."""
@@ -1014,6 +1051,8 @@ class ProofreadingWidget(QWidget):
             (session.thresholds_changed, self._sync_threshold),
             (session.review_settings_changed, self._on_review_settings_changed),
             (session.settings_changed, self._update_tooltips),
+            (session.frame_window_changed, self._on_frame_window_changed),
+            (session.defaults_applied, self._on_defaults_applied),
         ):
             with contextlib.suppress(TypeError, RuntimeError):
                 signal.disconnect(slot)

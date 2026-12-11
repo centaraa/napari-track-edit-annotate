@@ -77,7 +77,7 @@ def test_cli_writes_the_tables(tmp_path, capsys, suffix):
     text = capsys.readouterr().out
     summary = _summary(text)
     assert (summary["relinked"], summary["links_added"]) == (1, 1)
-    assert "voxel size [2.0, 2.0]" in text
+    assert "voxel size (µm): 2 x 2" in text
 
 
 def test_cli_no_features(tmp_path):
@@ -146,3 +146,58 @@ def test_python_dash_m(tmp_path):
     assert run.returncode == 0, run.stderr
     assert _summary(run.stdout)["links_kept"] == 2 * (N_FRAMES - 1)
     assert (tmp_path / "t_links.csv").exists()
+
+
+# ------------------------------------------------------------------ frame window
+
+
+def _cut_at_2(tmp_path):
+    """The corrected version cuts 1 -> 2 and 13 -> 14: one link removed in frame 1,
+    one in frame 3."""
+    corrected = _tracks()
+    UserDeleteEdge(corrected, (1, 2))
+    UserDeleteEdge(corrected, (13, 14))
+    return _geffs(tmp_path, corrected)
+
+
+def test_cli_frames(tmp_path, capsys):
+    original, corrected = _cut_at_2(tmp_path)
+    out = str(tmp_path / "t.csv")
+    args = [original, corrected, "--out", out, "--no-features"]
+    assert main([*args, "--frames", "2", "3"]) == 0
+    text = capsys.readouterr().out
+    assert _summary(text)["unlinked"] == 1  # 13 -> 14 only
+    assert "frames to proofread: frames 2–3 (given)" in text
+    nodes = pd.read_csv(tmp_path / "t_nodes.csv")
+    assert (nodes["in_window"] == nodes["t"].between(2, 3)).all()
+    assert main(args) == 0
+    text = capsys.readouterr().out
+    assert _summary(text)["unlinked"] == 2
+    assert "whole movie (none stored in the corrected geff)" in text
+
+
+def test_cli_frames_stored_in_the_corrected_geff(tmp_path, capsys):
+    from napari_track_edit.proofreading.geff_meta import write_frame_window
+
+    original, corrected = _cut_at_2(tmp_path)
+    write_frame_window(corrected, (0, 1))
+    write_frame_window(original, (2, 3))  # the original's is not used
+    args = [original, corrected, "--out", str(tmp_path / "t.csv"), "--no-features"]
+    assert main(args) == 0
+    text = capsys.readouterr().out
+    assert _summary(text)["unlinked"] == 1  # 1 -> 2
+    assert "frames 0–1 (stored in the corrected geff)" in text
+    assert main([*args, "--whole-movie"]) == 0
+    assert _summary(capsys.readouterr().out)["unlinked"] == 2
+    assert main([*args, "--frames", "3", "3"]) == 0
+    assert _summary(capsys.readouterr().out)["unlinked"] == 1
+
+
+def test_cli_bad_frames(tmp_path, capsys):
+    original, corrected = _geffs(tmp_path, _tracks())
+    out = str(tmp_path / "t.csv")
+    for extra in (["--frames", "4", "2"], ["--frames", "1", "2", "--whole-movie"]):
+        with pytest.raises(SystemExit) as error:
+            main([original, corrected, "--out", out, *extra])
+        assert error.value.code == 2
+    assert "after the last" in capsys.readouterr().err
