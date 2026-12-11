@@ -15,22 +15,38 @@ from napari_track_edit.proofreading import (
     TracksSnapshot,
     compute_link_scores,
 )
+from napari_track_edit.proofreading.divisions import (
+    DIVISION_FEATURES,
+    SKIP,
+    division_link_values,
+)
+from napari_track_edit.proofreading.lifecycle import segment_sizes
 from napari_track_edit.proofreading.scores import (
+    AMBIGUITY,
     COMBINABLE,
     MAD_TO_SD,
+    REL_STEP,
+    REL_STEP_Z,
     SCORE,
     SIZE_RATIO,
+    SIZE_VS_SEGMENT,
     SIZE_Z,
     STEP,
     STEP_Z,
     SWAP,
+    TRACK_SIZE,
+    _nanmedian_rows,
+    ambiguity_scores,
     linear_links,
+    local_drift,
+    rel_step_scores,
     robust_z,
     size_scores,
     step_scores,
     swap_scores,
     swap_scores_and_pairs,
 )
+from napari_track_edit.proofreading.snapshot import CONTINUATION
 
 # ------------------------------------------------------------------ helpers
 
@@ -635,7 +651,7 @@ def test_compute_link_scores_swap_switch():
 def test_compute_link_scores_progress():
     progress: list[float] = []
     compute_link_scores(_snapshot(_track(range(5))), progress=progress.append)
-    assert progress == [0.0, 0.3, 0.5, 1.0]
+    assert progress == [0.0, 0.2, 0.3, 0.5, 0.7, 0.8, 0.9, 1.0]
 
 
 def test_should_stop_raises_scoring_stopped():
@@ -655,7 +671,7 @@ def test_should_stop_raises_scoring_stopped():
         compute_link_scores(
             snapshot, progress=progress.append, should_stop=stop_on_third_check
         )
-    assert progress == [0.0, 0.3]
+    assert progress == [0.0, 0.2]
 
     # swap_scores checks too
     with pytest.raises(ScoringStopped):
@@ -692,11 +708,16 @@ def _sized_jumps() -> TracksSnapshot:
     return _snapshot(_track(JUMP_BACK_XS), sizes=sizes, default_diameter=10.0)
 
 
-def test_default_settings_combine_all_combinable():
+def test_default_settings_combine_step_size_and_rel_step():
+    """Every z-score is combined by default, the relative step's too (user decision,
+    2026-12-10)."""
     settings = ScoreSettings()
     assert settings.step is True
     assert settings.size is True
-    assert settings.combine == COMBINABLE == (STEP_Z, SIZE_Z)
+    assert settings.rel_step is True
+    assert settings.ambiguity is True
+    assert settings.combine == (STEP_Z, SIZE_Z, REL_STEP_Z)
+    assert COMBINABLE == (STEP_Z, SIZE_Z, REL_STEP_Z)
 
 
 def test_step_switch_gives_nan_steps():
@@ -729,13 +750,49 @@ def test_size_switch_gives_nan_sizes():
 
 def test_all_switches_off():
     snapshot = _crossing(swapped=True)
-    scores = compute_link_scores(
-        snapshot, ScoreSettings(step=False, size=False, swap=False)
+    off = ScoreSettings(
+        step=False,
+        size=False,
+        swap=False,
+        rel_step=False,
+        ambiguity=False,
+        segment_size=False,
+        divisions=False,
     )
+    scores = compute_link_scores(snapshot, off)
     assert set(scores.values) == set(FEATURES)
-    for key in (STEP, STEP_Z, SIZE_RATIO, SIZE_Z, SCORE):
-        assert np.isnan(scores.values[key]).all()
+    nan_keys = {STEP, STEP_Z, SIZE_RATIO, SIZE_Z, REL_STEP, REL_STEP_Z, AMBIGUITY}
+    nan_keys |= {TRACK_SIZE, SIZE_VS_SEGMENT, *DIVISION_FEATURES, SCORE}
+    for key in nan_keys:
+        assert np.isnan(scores.values[key]).all(), key
     assert np.all(scores.values[SWAP] == 0)
+    assert scores.segment_sizes is None
+    # frames skipped are always counted (cheap)
+    assert np.isfinite(scores.values[SKIP]).all()
+    assert set(FEATURES) - nan_keys == {SWAP, SKIP}
+
+
+def test_segment_size_division_and_skip_features_are_wired_in():
+    """compute_link_scores holds the values of lifecycle.segment_sizes and
+    divisions.division_link_values (with its window), and the per-segment sizes
+    for the "Segment size" list; none of them is combinable into qc_score."""
+    snapshot = _sized_jumps()
+    settings = ScoreSettings(segment_size_window=1)
+    scores = compute_link_scores(snapshot, settings)
+    sizes = segment_sizes(snapshot, window=1)
+    np.testing.assert_array_equal(scores.values[TRACK_SIZE], sizes.link_track_size)
+    np.testing.assert_array_equal(
+        scores.values[SIZE_VS_SEGMENT], sizes.link_size_vs_segment
+    )
+    np.testing.assert_array_equal(
+        scores.segment_sizes.segment_track_size, sizes.segment_track_size
+    )
+    for key, values in division_link_values(snapshot).items():
+        np.testing.assert_array_equal(scores.values[key], values)
+    assert not {TRACK_SIZE, SIZE_VS_SEGMENT, SKIP, *DIVISION_FEATURES} & set(COMBINABLE)
+    # combining a non-z-score is ignored
+    odd = compute_link_scores(snapshot, ScoreSettings(combine=(TRACK_SIZE, SKIP)))
+    assert np.isnan(odd.values[SCORE]).all()
 
 
 @pytest.mark.parametrize("key", [STEP_Z, SIZE_Z])
@@ -881,3 +938,289 @@ def test_smallest_swap_floor_keeps_swap_finite():
     large = compute_link_scores(_crossing(swapped=True), ScoreSettings(swap_floor=1.0))
     assert np.isfinite(small.values[SWAP]).all()
     assert small.values[SWAP].max() > large.values[SWAP].max()
+
+
+# ------------------------------------------------------------------ merges
+
+
+def _merge_after_tracks() -> TracksSnapshot:
+    """Two straight tracks along x (steps of 1, y 0 and 4) that a person merged into
+    one node at frame 6, which goes on along x; the first track jumps by 6 into the
+    merge, the second by sqrt(6² + 4²) = 7.2.
+
+        1-2-3-4-5-6 \\
+                      30 - 31 - 32 - 33
+        11-...-16    /
+    """
+    first = _track([0, 1, 2, 3, 4, 5], node_start=1, track_id=1)
+    second = _track([0, 1, 2, 3, 4, 5], node_start=11, track_id=1, y=4.0)
+    merged = _track([11, 12, 13, 14], node_start=30, track_id=1, t_start=6)
+    ids, times, positions, tracks, edges = (
+        a + b + c for a, b, c in zip(first, second, merged, strict=True)
+    )
+    edges += [(6, 30), (16, 30)]
+    return TracksSnapshot.from_arrays(
+        ids, times, positions, tracks, edges, sizes=[100.0] * len(ids)
+    )
+
+
+def test_merge_link_step_z_is_grouped_by_its_source_segment():
+    """A link into a merge ends its source's segment: its step z compares it with
+    the links before it on that segment (steps of 1), not with the merged node's
+    links. All other links are on their own segment, step 1, z 0."""
+    snapshot = _merge_after_tracks()
+    values = step_scores(snapshot, ScoreSettings(window=3, step_floor=0.05))
+    floor = 0.05 * 1.0  # default diameter
+    # the five links before it, all steps of 1: median 1, MAD 0 -> floor
+    assert _value(snapshot, values[STEP_Z], (6, 30)) == pytest.approx(
+        _z(6.0, 1.0, 0.0, floor)
+    )
+    assert _value(snapshot, values[STEP_Z], (16, 30)) == pytest.approx(
+        _z(np.hypot(6.0, 4.0), 1.0, 0.0, floor)
+    )
+    # the merge links are on the source segments: the last link before the merge
+    # is compared with 4 steps of 1 and the merge link
+    assert _value(snapshot, values[STEP_Z], (5, 6)) == pytest.approx(0.0)
+    assert _value(snapshot, values[STEP_Z], (30, 31)) == pytest.approx(0.0)
+
+
+def test_merge_links_have_no_size_ratio_and_no_swap():
+    snapshot = _merge_after_tracks()
+    scores = compute_link_scores(snapshot, ScoreSettings(neighbour=100.0))
+    for link in ((6, 30), (16, 30)):
+        assert math.isnan(_value(snapshot, scores.values[SIZE_RATIO], link))
+        assert math.isnan(_value(snapshot, scores.values[SIZE_Z], link))
+        assert _value(snapshot, scores.values[SWAP], link) == 0.0
+        assert math.isnan(_value(snapshot, scores.values[REL_STEP], link))
+        assert np.isfinite(_value(snapshot, scores.values[STEP_Z], link))
+    # the two tracks were compared with each other before the merge
+    assert len(scores.swap_pairs) > 0
+    assert set(scores.swap_pairs.segments.ravel().tolist()) <= {1, 11}
+    assert (scores.swap_pairs.track_ids == 1).all()  # both have track id 1
+
+
+# ------------------------------------------------------------------ local drift
+
+
+def _flow(velocities, positions=None, frames=2, **kwargs) -> TracksSnapshot:
+    """One-link-per-frame tracks along x: track k starts at positions[k] (x) and
+    moves by velocities[k] per frame."""
+    positions = (
+        positions
+        if positions is not None
+        else [10.0 * k for k in range(len(velocities))]
+    )
+    tracks = [
+        _track(
+            [x + v * t for t in range(frames)],
+            node_start=100 * (k + 1),
+            track_id=k + 1,
+        )
+        for k, (x, v) in enumerate(zip(positions, velocities, strict=True))
+    ]
+    return _snapshot(*tracks, **kwargs)
+
+
+def test_local_drift_is_the_median_of_the_neighbouring_links():
+    """Four tracks 1 apart (diameter 1, radius 3): each link's drift is the
+    component-wise median of the other three links' velocities."""
+    snapshot = _flow([1.0, 2.0, 3.0, 10.0], positions=[0.0, 1.0, 2.0, 3.0])
+    drift = local_drift(snapshot, ScoreSettings(drift_radius=3.0, drift_min_links=3))
+    x = {int(s): d[1] for (s, _), d in zip(snapshot.edges, drift, strict=True)}
+    assert x == {
+        100: pytest.approx(3.0),  # median(2, 3, 10)
+        200: pytest.approx(3.0),  # median(1, 3, 10)
+        300: pytest.approx(2.0),  # median(1, 2, 10)
+        400: pytest.approx(2.0),  # median(1, 2, 3)
+    }
+    assert np.allclose(drift[:, 0], 0.0)
+
+
+def test_local_drift_takes_the_nearest_links_and_the_radius():
+    # only 2 links within 1.5 (diameter 1): fewer than 3 -> the frame median
+    snapshot = _flow([1.0, 2.0, 3.0, 10.0], positions=[0.0, 1.0, 2.0, 3.0])
+    drift = local_drift(snapshot, ScoreSettings(drift_radius=1.5, drift_min_links=3))
+    assert drift[:, 1] == pytest.approx([2.5] * 4)  # median(1, 2, 3, 10), self included
+    # two nearest links only: 100 sees 200 and 300
+    drift = local_drift(
+        snapshot, ScoreSettings(drift_radius=3.0, drift_links=2, drift_min_links=2)
+    )
+    assert drift[0, 1] == pytest.approx(2.5)  # median(2, 3)
+
+
+def test_local_drift_leaves_out_divisions_and_frames_without_links():
+    """Division links never count for another link's drift, but get one; a frame
+    without continuation links has no drift."""
+    #  1 -> {2, 3} (a division at frame 0), and 4 -> 5 moving by 5 in frame 0
+    snapshot = TracksSnapshot.from_arrays(
+        node_ids=[1, 2, 3, 4, 5],
+        times=[0, 1, 1, 0, 1],
+        positions=[[0.0, 0.0], [0.0, -3.0], [0.0, 3.0], [0.0, 1.0], [0.0, 6.0]],
+        track_ids=[1, 2, 3, 4, 4],
+        edges=[(1, 2), (1, 3), (4, 5)],
+    )
+    drift = local_drift(snapshot, ScoreSettings(drift_min_links=1))
+    by_link = {
+        tuple(e): d[1] for e, d in zip(snapshot.edges.tolist(), drift, strict=True)
+    }
+    assert by_link == {(1, 2): 5.0, (1, 3): 5.0, (4, 5): 5.0}
+    lonely = TracksSnapshot.from_arrays(
+        [1, 2, 3], [0, 1, 1], np.zeros((3, 2)), [1, 2, 3], edges=[(1, 2), (1, 3)]
+    )
+    assert (local_drift(lonely, ScoreSettings()) == 0).all()
+
+
+# ------------------------------------------------------------------ relative step
+
+
+def test_rel_step_is_the_motion_against_the_drift_in_diameters():
+    """Tissue flowing by 2 per frame: the three tracks that flow along have a
+    relative step of 0, the one moving by 5 is 3 per frame faster than the median of
+    the others, i.e. 1.5 diameters (diameter 2) per frame."""
+    snapshot = _flow(
+        [2.0, 2.0, 2.0, 5.0], positions=[0.0, 1.0, 2.0, 3.0], default_diameter=2.0
+    )
+    values = rel_step_scores(snapshot, ScoreSettings())
+    assert values[REL_STEP] == pytest.approx([0.0, 0.0, 0.0, 1.5])
+
+
+def test_rel_step_only_for_continuation_links():
+    snapshot = _merge_after_tracks()
+    divided = TracksSnapshot.from_arrays(
+        [1, 2, 3], [0, 1, 1], np.zeros((3, 2)), [1, 2, 3], edges=[(1, 2), (1, 3)]
+    )
+    for s in (snapshot, divided):
+        values = rel_step_scores(s, ScoreSettings())
+        continuation = s.link_kinds == CONTINUATION
+        assert np.isnan(values[REL_STEP][~continuation]).all()
+        assert np.isfinite(values[REL_STEP][continuation]).all()
+
+
+def test_rel_step_z_flags_a_jump_on_its_segment():
+    """A track that jumps out and back (JUMP_BACK_XS) next to a track moving by 1
+    per frame, 1 away. Out: the neighbour's drift is 1, so 21 - 1 = 20 diameters per
+    frame. Back, the neighbour is far (fewer than drift_min_links = 1 nearby): the
+    drift is the median of the frame's two links, (-19 + 1) / 2 = -9, so 10."""
+    jump = _track(JUMP_BACK_XS, node_start=1, track_id=1)
+    flow = _track(list(range(11)), node_start=101, track_id=2, y=1.0)
+    snapshot = _snapshot(jump, flow)
+    settings = ScoreSettings(drift_min_links=1)
+    values = rel_step_scores(snapshot, settings)
+    # the jump's links: |21 - 1| and |-19 - 1| against the neighbour's drift of 1
+    assert _value(snapshot, values[REL_STEP], (5, 6)) == pytest.approx(20.0)
+    assert _value(snapshot, values[REL_STEP], (6, 7)) == pytest.approx(10.0)
+    assert _value(snapshot, values[REL_STEP_Z], (5, 6)) > 10
+    assert _value(snapshot, values[REL_STEP_Z], (2, 3)) == pytest.approx(0.0)
+
+
+# ------------------------------------------------------------------ ambiguity
+
+
+def _two_cells(swapped: bool) -> TracksSnapshot:
+    """Cells at x 0 and 10 in frame 0, at 2 and 11 in frame 1 (1D): linked
+    straight, or across."""
+    edges = [(1, 4), (2, 3)] if swapped else [(1, 3), (2, 4)]
+    return TracksSnapshot.from_arrays(
+        node_ids=[1, 2, 3, 4],
+        times=[0, 0, 1, 1],
+        positions=[0.0, 10.0, 2.0, 11.0],
+        track_ids=[1, 2, 1, 2],
+        edges=edges,
+    )
+
+
+def test_ambiguity_hand_computed():
+    """The two links' velocities are 2 and 1 (straight) or 11 and -8 (across): the
+    drift is their frame median (the cells are 10 diameters apart), 1.5 either way.
+
+    Straight, 1 -> 3: forward 0 + 1.5 is 0.5 from node 3 and 9.5 from node 4;
+    backward 2 - 1.5 is 0.5 from node 1 and 9.5 from node 2: 0.5 / 9.5.
+    Across, 1 -> 4: forward 1.5 is 9.5 from node 4, 0.5 from node 3; backward
+    11 - 1.5 = 9.5 is 9.5 from node 1, 0.5 from node 2: 9.5 / 0.5 = 19.
+    """
+    straight = ambiguity_scores(_two_cells(False), ScoreSettings())
+    assert straight == pytest.approx([0.5 / 9.5] * 2)
+    across = ambiguity_scores(_two_cells(True), ScoreSettings())
+    assert across == pytest.approx([19.0, 19.0])
+
+
+def test_ambiguity_zero_without_other_nodes_and_for_exact_links():
+    lonely = _snapshot(_track([0, 1, 2, 3]))
+    assert (ambiguity_scores(lonely, ScoreSettings()) == 0).all()
+
+
+def test_ambiguity_of_division_links_counts_the_sibling():
+    """Each daughter's link on its own: forward, the mother (no drift: no
+    continuation link) is 1 from the daughter and 2 from the sibling -> 0.5; the
+    other daughter, 2 away, is twice as far as its sibling -> 2. Backward the
+    mother is the only node of its frame."""
+    snapshot = TracksSnapshot.from_arrays(
+        node_ids=[1, 2, 3],
+        times=[0, 1, 1],
+        positions=[0.0, 1.0, -2.0],
+        track_ids=[1, 2, 3],
+        edges=[(1, 2), (1, 3)],
+    )
+    values = ambiguity_scores(snapshot, ScoreSettings())
+    assert values == pytest.approx([0.5, 2.0])
+
+
+def test_ambiguity_at_a_merge_ignores_the_other_parents_backward():
+    """Parents at 0 and 2 merge into a node at 1; a node at 5 is unrelated. Backward
+    from the merge node, the other parent (1 away) is linked too, so the nearest
+    other node is the one at 5: 1 / 4. Forward, the merge node is the only node."""
+    snapshot = TracksSnapshot.from_arrays(
+        node_ids=[1, 2, 3, 4],
+        times=[0, 0, 0, 1],
+        positions=[0.0, 2.0, 5.0, 1.0],
+        track_ids=[1, 2, 3, 1],
+        edges=[(1, 4), (2, 4)],
+    )
+    values = ambiguity_scores(snapshot, ScoreSettings())
+    assert values == pytest.approx([0.25, 0.25])
+
+
+def test_ambiguity_over_a_frame_gap_uses_the_target_frame():
+    """1 -> 3 skips frame 1 (v 2 per frame); 4 -> 5 far away stands still. The
+    drift is the frame median of the two velocities, 1, times 2 frames for 1 -> 3:
+    forward 0 + 2 is 2 from node 3, and frame 2 has no other node (node 2 sits
+    right on the prediction, but in frame 1): 0. Backward 4 - 2 is 2 from node 1 and
+    98 from node 4. For 4 -> 5: 1 from node 5 and 99 from node 2, both ways."""
+    snapshot = TracksSnapshot.from_arrays(
+        node_ids=[1, 2, 3, 4, 5],
+        times=[0, 1, 2, 0, 1],
+        positions=[0.0, 2.0, 4.0, 100.0, 100.0],
+        track_ids=[1, 2, 1, 3, 3],
+        edges=[(1, 3), (4, 5)],
+    )
+    values = ambiguity_scores(snapshot, ScoreSettings())
+    assert values == pytest.approx([2.0 / 98.0, 1.0 / 99.0])
+
+
+def test_new_features_switches_and_combination():
+    snapshot = _sized_jumps()
+    on = compute_link_scores(snapshot)
+    assert np.isfinite(on.values[REL_STEP][~np.isnan(on.values[STEP_Z])]).all()
+    assert np.isfinite(on.values[AMBIGUITY]).all()
+    off = compute_link_scores(snapshot, ScoreSettings(rel_step=False, ambiguity=False))
+    for key in (REL_STEP, REL_STEP_Z, AMBIGUITY):
+        assert np.isnan(off.values[key]).all()
+    combined = compute_link_scores(snapshot, ScoreSettings(combine=(REL_STEP_Z,)))
+    np.testing.assert_array_equal(combined.values[SCORE], combined.values[REL_STEP_Z])
+    # qc_ambiguity is not a z-score: never combined
+    alone = compute_link_scores(snapshot, ScoreSettings(combine=(AMBIGUITY,)))
+    assert np.isnan(alone.values[SCORE]).all()
+
+
+def test_nanmedian_rows_matches_numpy():
+    rng = np.random.default_rng(0)
+    values = rng.normal(size=(200, 7, 3))
+    values[rng.random(values.shape) < 0.4] = np.nan
+    values[0] = np.nan
+    with pytest.warns(RuntimeWarning):
+        expected = np.nanmedian(values, axis=1)
+    np.testing.assert_allclose(_nanmedian_rows(values), expected, equal_nan=True)
+    flat = values[:, :, 0]
+    with pytest.warns(RuntimeWarning):
+        expected = np.nanmedian(flat, axis=1)
+    np.testing.assert_allclose(_nanmedian_rows(flat), expected, equal_nan=True)

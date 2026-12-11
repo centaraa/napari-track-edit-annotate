@@ -66,6 +66,7 @@ from napari_track_edit.application_menus.main_app import (
 )
 from napari_track_edit.application_menus.proofreading_session import (
     DEFAULT_DIAMETER,
+    LIST_KEYS,
     SCORE_INFO,
     ProofreadingSession,
 )
@@ -74,6 +75,7 @@ from napari_track_edit.application_menus.proofreading_settings_widget import (
 )
 from napari_track_edit.application_menus.proofreading_widget import (
     COLUMNS,
+    PANEL_LINKS,
     ProofreadingWidget,
 )
 from napari_track_edit.data_views.views.table.custom_table_widget import (
@@ -86,19 +88,33 @@ from napari_track_edit.proofreading import (
     compute_link_scores,
     review_items,
 )
+from napari_track_edit.proofreading.divisions import (
+    CASCADE,
+    DIV_SEP_MIN,
+    DIV_SIZE_SUM,
+)
+from napari_track_edit.proofreading.review import (
+    LIFECYCLE,
+    MISSED_DIVISION,
+    SUSPICIOUS,
+    exceeds,
+)
 from napari_track_edit.proofreading.scores import (
+    REL_STEP_Z,
     SCORE,
     SIZE_RATIO,
     SIZE_Z,
     STEP,
     STEP_Z,
     SWAP,
+    TRACK_SIZE,
 )
 from napari_track_edit.proofreading.storage import (
     FEATURES,
     INTERESTING,
     NEW_NODE,
     NO_PARENT,
+    NODE_FEATURES,
     PARENT0,
     REVIEWED,
     node_key,
@@ -121,7 +137,21 @@ def _load_synthetic_module():
 
 synthetic = _load_synthetic_module()
 
-KEYS = list(SCORE_INFO)  # the "List by" options, in order
+#: The "List by" options of one item per run of links on a segment (or swap pair),
+#: in order: they are the first options of the box. The lists grouped per division,
+#: cascade, segment or node are tested in test_proofreading_new_lists.py and
+#: tests/proofreading (test_review_lists.py, test_invariants.py).
+GROUPED_LISTS = {
+    TRACK_SIZE,
+    LIFECYCLE,
+    SUSPICIOUS,
+    DIV_SEP_MIN,
+    DIV_SIZE_SUM,
+    CASCADE,
+    MISSED_DIVISION,
+}
+KEYS = [key for key in LIST_KEYS if key not in GROUPED_LISTS]
+assert list(LIST_KEYS)[: len(KEYS)] == KEYS
 _SCORE_COL, _FEATURE_COL, _FRAMES_COL, _TRACK_COL, _STATUS_COL = range(len(COLUMNS))
 
 N_SMALL_NODES = 334
@@ -173,7 +203,7 @@ def node_column(tracks: Tracks, key: str) -> dict[int, object]:
 
 
 def qc_in_columns(tracks: Tracks) -> dict[str, dict[int, object]]:
-    return {node_key(f): node_column(tracks, node_key(f)) for f in FEATURES}
+    return {node_key(f): node_column(tracks, node_key(f)) for f in NODE_FEATURES}
 
 
 def same_value(a, b) -> bool:
@@ -203,14 +233,16 @@ def listed_links(widget: ProofreadingWidget) -> set[tuple[int, int]]:
 
 
 def links_at_or_above(scores, key: str, threshold: float) -> set[tuple[int, int]]:
+    """The links on the suspicious side of the threshold (|value| for "both")."""
     values = np.asarray(scores.values[key], dtype=float)
-    if key == SIZE_RATIO:
-        values = np.abs(values)
-    hit = np.nan_to_num(values, nan=-np.inf) >= threshold
+    hit = exceeds(values, threshold, SCORE_INFO[key].direction)
     return {(int(s), int(t)) for s, t in scores.edges[hit]}
 
 
-_HIST_LABEL = re.compile(r": (\d+) of (\d+) links at or above (\S+)$")
+_HIST_LABEL = re.compile(
+    r": (\d+) of (\d+) (?:links|divisions|segments) "
+    r"(?:at or above|below|with \|value\| at or above) (\S+)$"
+)
 
 
 def hist_counts(settings: ProofreadingSettingsWidget, key: str):
@@ -507,7 +539,7 @@ def assert_panel_shows_selection(widget: ProofreadingWidget) -> None:
     )
     text = widget.item_label.text()
     assert f"{item.score:.2f}" in text
-    for source, target in item.links:
+    for source, target in item.links[:PANEL_LINKS]:
         assert f"{source}→{target}" in text
 
 
@@ -632,9 +664,17 @@ def test_fresh_app_click_everything_before_loading(make_app, qtbot):
         app.type_into(st.size_floor, 0.3)
         app.type_into(st.neighbour_dist, 2.5)
         app.type_into(st.swap_floor, 0.2, finish="focus")
-        for box in (st.step_box, st.size_box, st.swap_box):
+        for box in (
+            st.step_box,
+            st.size_box,
+            st.swap_box,
+            st.rel_step_box,
+            st.ambiguity_box,
+        ):
             app.click_group_check(box)
             app.click_group_check(box)
+        # every z-score is combined by default: clicking every check box
+        # leaves none
         for check in st.combine_checks.values():
             app.click_check(check)
         assert app.session.settings.combine == ()
@@ -651,7 +691,7 @@ def test_fresh_app_click_everything_before_loading(make_app, qtbot):
             step=True,
             size=True,
             swap=True,
-            combine=(STEP_Z, SIZE_Z),
+            combine=(STEP_Z, SIZE_Z, REL_STEP_Z),
         )
         assert app.session.settings == expected
 
@@ -1111,7 +1151,7 @@ def test_score_all_after_edits_writes_qc_in_only_for_original_links(make_app, qt
             if node in (b, d) or parent == NO_PARENT:
                 continue
             row = rows[(parent, node)]
-            for f in FEATURES:
+            for f in NODE_FEATURES:
                 assert same_value(
                     after[node_key(f)][node], float(scores.values[f][row])
                 ), (node, f)
@@ -2040,9 +2080,12 @@ def test_burst_of_edits_and_undos(make_app, qtbot):
             if pr.status_at(row) == "link changed"
         ]
         assert len(changed) == 3
-        assert app.selected_item() == shown
+        # the same item (its links): its score may change with the live
+        # re-scoring, since the relative step z-score (part of qc_score) uses the
+        # motion of the neighbouring cells
+        assert app.selected_item().links == shown.links
         app.click_header(_STATUS_COL)
-        assert app.selected_item() == shown
+        assert app.selected_item().links == shown.links
         assert_panel_shows_selection(pr)
 
         before = session.scores

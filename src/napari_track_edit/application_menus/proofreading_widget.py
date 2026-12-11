@@ -8,6 +8,13 @@ time: the next one to fix. The full list can be shown too.
 For an item: fix it with the normal editing tools (its status becomes "link changed"
 when one of its links no longer exists in the graph, so undo and redo need no
 bookkeeping), or press "Links correct" when it is right (qc_reviewed), or skip it.
+A "Possible missed divisions" item whose source got a second child is "division
+added". Node-level items (a track start or end, a segment of one node) have no
+links: a start or end is "linked" once the start got a parent or the end a child
+(see lifecycle.still_open), a segment of one node "link changed" once its node's
+number of parents or children differs from when it was listed; "node deleted" when
+the node is gone. "Node correct" marks the start (qc_start_reviewed), the end
+(qc_end_reviewed) or the node (qc_node_reviewed) reviewed, never the incoming link.
 """
 
 from __future__ import annotations
@@ -35,26 +42,45 @@ from qtpy.QtWidgets import (
 )
 
 from napari_track_edit.application_menus.proofreading_session import (
+    LIST_KEYS,
     SCORE_INFO,
-    THRESHOLD_RANGE,
     ProofreadingSession,
 )
 from napari_track_edit.proofreading import ReviewItem, review_items
+from napari_track_edit.proofreading.divisions import (
+    DIV_SEP_MAX,
+    DIV_SEP_MIN,
+    DIV_SIZE_SUM,
+    SKIP,
+)
+from napari_track_edit.proofreading.lifecycle import still_open
+from napari_track_edit.proofreading.review import (
+    END_KIND,
+    MISSED_DIVISION,
+    REVIEW_KEYS,
+    START_KIND,
+)
 from napari_track_edit.proofreading.scores import (
+    AMBIGUITY,
+    REL_STEP,
+    REL_STEP_Z,
     SIZE_RATIO,
     SIZE_Z,
     STEP,
     STEP_Z,
     SWAP,
+    TRACK_SIZE,
 )
 from napari_track_edit.proofreading.storage import (
     INTERESTING,
     REVIEWED,
+    current_links,
     ensure_features,
+    existing_links,
     existing_nodes,
     node_values,
-    parents_of,
     set_nodes,
+    snapshot_around,
 )
 
 COLUMNS = ["Score", "Score type", "Frames", "Track(s)", "Status"]
@@ -63,6 +89,20 @@ _SCORE, _FEATURE, _FRAMES, _TRACK, _STATUS = range(len(COLUMNS))
 #: Status shown for an item: a link of it was changed, all its links reviewed, or "".
 CHANGED_STATUS = "link changed"
 REVIEWED_STATUS = "reviewed"
+#: Status of a node-level item whose start got a parent or end a child, and of one
+#: whose node was deleted. A segment of one node whose links changed: CHANGED_STATUS.
+LINKED_STATUS = "linked"
+DELETED_STATUS = "node deleted"
+#: Status of a "Possible missed divisions" item whose source has two or more
+#: children now (the missed division was added).
+DIVISION_ADDED_STATUS = "division added"
+
+#: Labels of the "correct" button for link items and for node-level items.
+LINKS_CORRECT = "Links correct ✓ — next"
+NODE_CORRECT = "Node correct ✓ — next"
+
+#: Links of an item shown with their values in the panel, at most.
+PANEL_LINKS = 8
 
 #: Wait this long (ms) after the last change of the threshold box before listing.
 THRESHOLD_DELAY = 300
@@ -73,6 +113,11 @@ MARK_NAMES = {
     INTERESTING: "biologically interesting (qc_interesting)",
 }
 
+#: The panel's text when nothing is listed.
+NOTHING_LISTED = (
+    "Nothing at or above this threshold. Lower it, or list by another score."
+)
+
 
 class ReviewModel(QAbstractTableModel):
     """The review items as a lazy table: only the shown rows are drawn."""
@@ -81,6 +126,9 @@ class ReviewModel(QAbstractTableModel):
         super().__init__(parent)
         self.items: list[ReviewItem] = []
         self.status: list[str] = []
+        #: The tooltip of a score key (the widget gives the session's, which follows
+        #: the settings).
+        self.tooltip_of = lambda key: SCORE_INFO[key].full_tooltip
 
     def set_items(self, items: list[ReviewItem]) -> None:  # noqa: D102
         self.beginResetModel()
@@ -96,7 +144,7 @@ class ReviewModel(QAbstractTableModel):
         item = self.items[row]
         column = self._sort_column
         if column == _SCORE:
-            return item.score
+            return item.severity  # worst first when descending, also for "below"
         if column == _FEATURE:
             return item.feature
         if column == _FRAMES:
@@ -179,12 +227,15 @@ class ReviewModel(QAbstractTableModel):
             if column == _STATUS:
                 return self.status[index.row()]
         if role == Qt.ToolTipRole:
-            info = SCORE_INFO.get(item.feature)
-            if column == _FEATURE and info is not None:
-                return info.tooltip
-            return f"{len(item.links)} link(s): " + ", ".join(
+            if column == _FEATURE and item.feature in SCORE_INFO:
+                return self.tooltip_of(item.feature)
+            if not item.links:
+                return item.note or f"node {item.node}"
+            links = f"{len(item.links)} link(s): " + ", ".join(
                 f"{s}→{t}" for s, t in item.links
             )
+            # the reason first, where the list gives one
+            return f"{item.note}\n{links}" if item.note else links
         return None
 
 
@@ -201,6 +252,12 @@ class ProofreadingWidget(QWidget):
         self._closed = False  # set by cleanup: the dock is going
         self._row_at_press: int | None = None
         self._quiet_selection = False  # True while the list re-selects an item
+        #: The undo position (_history_position) at which each item (by its units)
+        #: was first listed since the list was last built from scratch. A done item
+        #: listed after an edit that has been undone since is not kept (see
+        #: update_review_list): e.g. the ends an unrelated deleted link made, which
+        #: its undo closed again.
+        self._listed_at: dict[tuple, int] = {}
         self._threshold_timer = QTimer(self)
         self._threshold_timer.setSingleShot(True)
         self._threshold_timer.setInterval(THRESHOLD_DELAY)
@@ -219,6 +276,8 @@ class ProofreadingWidget(QWidget):
         session.running_changed.connect(self._on_running_changed)
         session.scores_changed.connect(self._on_scores_changed)
         session.thresholds_changed.connect(self._sync_threshold)
+        session.review_settings_changed.connect(self._on_review_settings_changed)
+        session.settings_changed.connect(self._update_tooltips)
         self.tracks_viewer.tracks_updated.connect(self._on_tracks_updated)
         # a tab opened again shows the session's state
         self._on_running_changed(session.running)
@@ -234,26 +293,27 @@ class ProofreadingWidget(QWidget):
 
         pick_row = QHBoxLayout()
         self.review_by = QComboBox()
-        for i, (key, info) in enumerate(SCORE_INFO.items()):
-            self.review_by.addItem(info.label, key)
-            self.review_by.setItemData(i, info.tooltip, Qt.ToolTipRole)
+        for key in LIST_KEYS:
+            self.review_by.addItem(SCORE_INFO[key].label, key)
+        self._update_tooltips()
         self.review_by.setToolTip(
             "The score to list the links by. All scores are computed for every link; "
             "the Proofreading settings tab shows their distributions."
         )
         self.review_by.currentIndexChanged.connect(self._on_review_by_changed)
+        self.threshold_label = QLabel("at least")
         self.threshold = QDoubleSpinBox()
-        self.threshold.setRange(*THRESHOLD_RANGE)
-        self.threshold.setDecimals(2)
-        self.threshold.setSingleStep(0.5)
         self._set_threshold_box(self.session.thresholds[self.review_by.currentData()])
-        self.threshold.setToolTip("List the links whose chosen score is at least this.")
+        self.threshold.setToolTip(
+            "List the links whose chosen score is on its suspicious side of this: at "
+            "least it, below it, or |value| at least it (see the score's tooltip)."
+        )
         # list shortly after the value changes, at once when editing is finished
         self.threshold.valueChanged.connect(self._threshold_timer.start)
         self.threshold.editingFinished.connect(self._on_threshold_edited)
         pick_row.addWidget(QLabel("List by"))
         pick_row.addWidget(self.review_by, stretch=1)
-        pick_row.addWidget(QLabel("at least"))
+        pick_row.addWidget(self.threshold_label)
         pick_row.addWidget(self.threshold)
         layout.addLayout(pick_row)
 
@@ -327,10 +387,12 @@ class ProofreadingWidget(QWidget):
         row.addWidget(self.show_button)
         row.addWidget(self.skip_button)
         layout.addLayout(row)
-        self.correct_button = QPushButton("Links correct ✓ — next")
+        self.correct_button = QPushButton(LINKS_CORRECT)
         self.correct_button.setToolTip(
             "The item's links are correct: mark them reviewed (qc_reviewed) and go to "
-            "the next open item. Links you changed count as wrong on their own."
+            "the next open item. Links you changed count as wrong on their own. For "
+            "a track start or end, or a segment of one node: the node is correct "
+            "(qc_start_reviewed, qc_end_reviewed or qc_node_reviewed)."
         )
         self.correct_button.clicked.connect(self.links_correct_and_next)
         layout.addWidget(self.correct_button)
@@ -346,6 +408,7 @@ class ProofreadingWidget(QWidget):
         layout.addWidget(self.show_list)
 
         self.model = ReviewModel(self)
+        self.model.tooltip_of = self.session.score_tooltip
         self.table = QTableView()
         self.table.setModel(self.model)
         self.table.setSortingEnabled(True)
@@ -424,12 +487,29 @@ class ProofreadingWidget(QWidget):
             self._select_quietly(self._next_open_row(-1, forward=True))
         self._update_current()
 
+    def _update_tooltips(self) -> None:
+        """The "List by" tooltips, with the current settings (e.g. the segment-size
+        window)."""
+        for i in range(self.review_by.count()):
+            key = self.review_by.itemData(i)
+            self.review_by.setItemData(
+                i, self.session.score_tooltip(key), Qt.ToolTipRole
+            )
+
     def _set_threshold_box(self, value: float) -> None:
-        """Show a threshold without listing again (no valueChanged), with the unit
-        of the chosen score."""
-        unit = SCORE_INFO[self.review_by.currentData()].unit
+        """Show a threshold without listing again (no valueChanged), with the unit,
+        the comparison, the range, step and decimals of the chosen score (the same
+        as in the Proofreading settings tab: ScoreInfo.threshold_spec)."""
+        info = SCORE_INFO[self.review_by.currentData()]
+        unit = info.unit
+        low, high, step, decimals = info.threshold_spec
+        self.threshold_label.setText(info.comparison)
+        self.threshold_label.setToolTip(info.direction_text)
         self.threshold.blockSignals(True)
         try:
+            self.threshold.setDecimals(decimals)
+            self.threshold.setRange(low, high)
+            self.threshold.setSingleStep(step)
             self.threshold.setSuffix(f" {unit}" if unit and unit != "z" else "")
             self.threshold.setValue(value)
         finally:
@@ -466,6 +546,11 @@ class ProofreadingWidget(QWidget):
         self.update_review_list(keep_progress=True)
         self._update_current()
 
+    def _on_review_settings_changed(self) -> None:
+        """A setting of the lists built from several scores changed: list again."""
+        self.update_review_list(keep_progress=True)
+        self._update_current()
+
     # ---------------------------------------------------------------- list
 
     def update_review_list(self, keep_progress: bool = False) -> None:
@@ -481,32 +566,50 @@ class ProofreadingWidget(QWidget):
             self.model.set_items([])
             self._update_current()
             return
+        key = self.review_by.currentData()
         items = review_items(
-            snapshot, scores, self.review_by.currentData(), self.threshold.value()
+            snapshot,
+            scores,
+            key,
+            self.threshold.value(),
+            direction=SCORE_INFO[key].direction,
+            settings=self.session.review_settings,
         )
         selected_links: set = set()
-        if keep_progress:
+        position = self._history_position()
+        if not keep_progress:
+            self._listed_at.clear()
+        else:
             row = self._selected_row()
             if row is not None:
-                selected_links = set(self.model.items[row].links)
+                selected_links = set(self.model.items[row].units)
+            # done items stay, unless the edits made since they were first listed
+            # have been undone: then they are not "done" by the user, the undo took
+            # away what they were about (reviewed ones always stay)
             done = [
                 item
                 for item, status in zip(
                     self.model.items, self.model.status, strict=True
                 )
                 if status
+                and (
+                    status == REVIEWED_STATUS
+                    or self._listed_at.get(item.units, position) <= position
+                )
             ]
-            # a done item stays; a new item only about links of a done item is left
-            # out, so that the done item keeps showing its status
-            done_links = {link for item in done for link in item.links}
-            items = [item for item in items if not set(item.links) <= done_links]
-            listed = {link for item in items for link in item.links}
-            items += [item for item in done if not listed & set(item.links)]
+            # a done item stays; a new item only about links (or the node) of a done
+            # item is left out, so that the done item keeps showing its status
+            done_links = {unit for item in done for unit in item.units}
+            items = [item for item in items if not set(item.units) <= done_links]
+            listed = {unit for item in items for unit in item.units}
+            items += [item for item in done if not listed & set(item.units)]
+        for item in items:
+            self._listed_at.setdefault(item.units, position)
         self.model.set_items(items)
         self.refresh_status()
         if selected_links:
             for row, item in enumerate(self.model.items):
-                if selected_links & set(item.links):
+                if selected_links & set(item.units):
                     self._select_quietly(row)
                     break
         if self._selected_row() is None:
@@ -514,11 +617,25 @@ class ProofreadingWidget(QWidget):
             # the item shown is no longer listed (threshold, live update)
             self._select_quietly(self._next_open_row(-1, forward=True))
 
+    def _history_position(self) -> int:
+        """How many edits of the scored tracks are applied now (funtracks' undo
+        pointer: an undo lowers it, a redo or a new edit raises it)."""
+        tracks = self.session.run_tracks
+        history = getattr(tracks, "action_history", None)
+        return int(getattr(history, "_undo_pointer", -1))
+
     def refresh_status(self) -> None:
         """Status of each item from the graph: "link changed" if one of its links no
-        longer exists, "reviewed" if all are reviewed, else "".
+        longer exists, "division added" for a "Possible missed divisions" item whose
+        source has two or more children now, "reviewed" if all are reviewed, else "".
 
-        Only the items' target nodes are looked up, so this stays fast on big graphs.
+        A link exists if it is in the current set of links (whatever else links to
+        its nodes, e.g. a second parent at a merge). Only the items' target nodes are
+        looked up, so this stays fast on big graphs. A node-level item (no links) is
+        "node deleted" when its node is gone, "linked" when its start got a parent
+        or its end a child (lifecycle.still_open), "link changed" for a segment of
+        one node whose degrees changed since it was listed, "reviewed" when its
+        start, end or node is (ReviewItem.review_key).
         """
         self._status_pending = False
         tracks = self.session.run_tracks
@@ -526,22 +643,108 @@ class ProofreadingWidget(QWidget):
         if tracks is None or not items:
             self._update_current()
             return
-        targets = sorted({t for item in items for t in item.targets})
-        parents = parents_of(tracks, targets)
-        alive = list(parents)
-        reviewed = dict(zip(alive, node_values(tracks, alive, REVIEWED), strict=True))
+        # the items' own links, not the targets' original parents: after a
+        # re-scoring an item can be about a link the user made
+        current = current_links(tracks)
+        links = list(dict.fromkeys(link for item in items for link in item.links))
+        exists = dict(
+            zip(links, existing_links(tracks, links, current).tolist(), strict=True)
+        )
+        # an item with a missing link is "link changed" anyway; the targets of the
+        # existing links exist
+        targets = sorted({t for link, ok in exists.items() if ok for t in link[1:]})
+        reviewed = {
+            REVIEWED: dict(
+                zip(targets, node_values(tracks, targets, REVIEWED), strict=True)
+            )
+        }
+        node_state = self._node_item_state(tracks, items, current)
+        for kind, key in REVIEW_KEYS.items():
+            nodes = sorted(
+                {n for (n, k), state in node_state.items() if k == kind and not state}
+            )
+            reviewed[key] = dict(
+                zip(nodes, node_values(tracks, nodes, key), strict=True)
+            )
+        divided = self._divided_sources(items, current)
         result = []
         for item in items:
-            # the item's own links, not the targets' original parents: after a
-            # re-scoring an item can be about a link the user made
-            if any(parents.get(t) != s for s, t in item.links):
+            marks = reviewed[item.review_key]
+            if item.is_node_item:
+                state = node_state[item.node, item.kind]
+                if state:
+                    result.append(state)
+                elif marks.get(item.node):
+                    result.append(REVIEWED_STATUS)
+                else:
+                    result.append("")
+            elif not all(exists[link] for link in item.links):
                 result.append(CHANGED_STATUS)
-            elif all(reviewed.get(t) for t in item.targets):
+            elif item.feature == MISSED_DIVISION and item.links[0][0] in divided:
+                result.append(DIVISION_ADDED_STATUS)
+            elif all(marks.get(t) for t in item.targets):
                 result.append(REVIEWED_STATUS)
             else:
                 result.append("")
         self.model.set_status(result)
         self._update_current()
+
+    @staticmethod
+    def _divided_sources(items, current: np.ndarray) -> set[int]:
+        """The sources of the "Possible missed divisions" items that have two or
+        more children now."""
+        sources = {
+            item.links[0][0] for item in items if item.feature == MISSED_DIVISION
+        }
+        if not sources or len(current) == 0:
+            return set()
+        hit = current[np.isin(current[:, 0], list(sources)), 0]
+        ids, counts = np.unique(hit, return_counts=True)
+        return set(ids[counts >= 2].tolist())
+
+    @staticmethod
+    def _node_item_state(tracks, items, current) -> dict[tuple[int, str], str]:
+        """(node, kind) -> DELETED_STATUS, LINKED_STATUS, CHANGED_STATUS or "" (still
+        open) for the node-level items, from the links touching their nodes now."""
+        degrees: dict[tuple[int, str], tuple[int, ...]] = {}
+        for item in items:
+            if item.is_node_item:
+                degrees.setdefault((item.node, item.kind), item.degrees)
+        if not degrees:
+            return {}
+        keys = list(degrees)
+        nodes = [node for node, _ in keys]
+        around = snapshot_around(tracks, nodes, current)
+        alive = set(around.node_ids.tolist())
+        is_start = still_open(around, nodes, ["start"] * len(nodes))
+        is_end = still_open(around, nodes, ["end"] * len(nodes))
+        # -1 for deleted nodes (then not used; the snapshot may have no rows at all)
+        rows = around.rows_of(nodes)
+        found = rows >= 0
+        n_parents = np.zeros(len(rows), dtype=np.int64)
+        n_children = np.zeros(len(rows), dtype=np.int64)
+        n_parents[found] = around.n_parents[rows[found]]
+        n_children[found] = around.n_children[rows[found]]
+        n_parents, n_children = n_parents.tolist(), n_children.tolist()
+        state = {}
+        for i, ((node, kind), start, end) in enumerate(
+            zip(keys, is_start, is_end, strict=True)
+        ):
+            if node not in alive:
+                state[node, kind] = DELETED_STATUS
+            elif kind == START_KIND:
+                # open while the start has no parent
+                state[node, kind] = "" if start else LINKED_STATUS
+            elif kind == END_KIND:
+                # open while the end has no child
+                state[node, kind] = "" if end else LINKED_STATUS
+            else:
+                # a segment of one node (its size is the issue): open while its
+                # links are as when it was listed (none, if that is not known)
+                listed = tuple(degrees[node, kind]) or (0, 0)
+                now = (n_parents[i], n_children[i])
+                state[node, kind] = "" if now == listed else CHANGED_STATUS
+        return state
 
     def _selected_row(self) -> int | None:
         rows = self.table.selectionModel().selectedRows()
@@ -634,17 +837,19 @@ class ProofreadingWidget(QWidget):
             self.table.selectRow(row)
 
     def links_correct_and_next(self) -> None:
-        """Mark the selected item's links as reviewed and go to the next item."""
+        """Mark the selected item's links (or, for a node-level item, its start, end
+        or node) as reviewed and go to the next item."""
         row = self._selected_row()
         tracks = self.session.run_tracks
         if row is not None and tracks is not None:
             item = self.model.items[row]
+            key = item.review_key
             added = ensure_features(tracks)
-            written = set_nodes(tracks, item.targets, REVIEWED, True)
+            written = set_nodes(tracks, item.review_nodes, key, True)
             if added:
                 self.session.refresh_tables()
             else:
-                self.session.patch_views(written, {REVIEWED: True})
+                self.session.patch_views(written, {key: True})
             self.refresh_status()
         self.go_to_next(forward=True)
 
@@ -661,7 +866,10 @@ class ProofreadingWidget(QWidget):
             index = int(hits[0]) if len(hits) else None
         if scores is None or index is None:
             return f"{link[0]}→{link[1]}: not scored"
-        v = {key: float(values[index]) for key, values in scores.values.items()}
+        # NaN ("–") for a score these scores lack
+        v = dict.fromkeys(SCORE_INFO, np.nan) | {
+            key: float(values[index]) for key, values in scores.values.items()
+        }
 
         def fmt(x: float, digits: int = 1) -> str:
             return "–" if np.isnan(x) else f"{x:.{digits}f}"
@@ -670,12 +878,28 @@ class ProofreadingWidget(QWidget):
         size_text = (
             "–"
             if np.isnan(size)
-            else f"×{2.0**size:.2f} (log2 {abs(size):.2f}, z {fmt(v[SIZE_Z])})"
+            else f"×{2.0**size:.2f} (log2 {size:+.2f}, z {fmt(v[SIZE_Z])})"
         )
-        return (
-            f"{link[0]}→{link[1]}: step {fmt(v[STEP])} µm/frame "
-            f"(z {fmt(v[STEP_Z])}), size {size_text}, swap {fmt(v[SWAP], 2)}"
+        # positions in µm, or in pixels for tracks without any voxel size
+        snapshot = self.session.snapshot
+        unit = "µm" if snapshot is None or snapshot.has_scale else "px"
+        text = (
+            f"{link[0]}→{link[1]}: step {fmt(v[STEP])} {unit}/frame "
+            f"(z {fmt(v[STEP_Z])}), relative step {fmt(v[REL_STEP], 2)} × diameter/"
+            f"frame (z {fmt(v[REL_STEP_Z])}), size {size_text}, swap "
+            f"{fmt(v[SWAP], 2)}, ambiguity {fmt(v[AMBIGUITY], 2)}"
         )
+        if not np.isnan(v[TRACK_SIZE]):
+            text += f", segment size log2 {v[TRACK_SIZE]:+.2f}"
+        if not np.isnan(v[DIV_SEP_MIN]):
+            text += (
+                f", division: daughters {fmt(v[DIV_SEP_MIN], 2)}–"
+                f"{fmt(v[DIV_SEP_MAX], 2)} × diameter apart, sizes vs mother log2 "
+                f"{fmt(v[DIV_SIZE_SUM], 2)}"
+            )
+        if v[SKIP] > 0:
+            text += f", skips {int(v[SKIP])} frame(s)"
+        return text
 
     def _update_current(self) -> None:
         """Show the selected item, and where the user is, in the panel."""
@@ -686,15 +910,22 @@ class ProofreadingWidget(QWidget):
         for button in (self.previous_button, self.skip_button, self.show_button):
             button.setEnabled(n > 0)
         self.correct_button.setEnabled(row is not None)
+        node_item = row is not None and self.model.items[row].is_node_item
+        self.correct_button.setText(NODE_CORRECT if node_item else LINKS_CORRECT)
         if not has_scores:
             self.position_label.setText("Score the links to start.")
             self.item_label.setText("")
             return
         if n == 0:
-            self.position_label.setText(
-                "Nothing at or above this threshold. Lower it, or list by another "
-                "score."
-            )
+            off = self.session.switched_off(self.review_by.currentData())
+            if off:
+                names = " and ".join(off)
+                self.position_label.setText(
+                    f"Nothing listed: {names} {'is' if len(off) == 1 else 'are'} "
+                    "switched off in the Proofreading settings tab."
+                )
+            else:
+                self.position_label.setText(NOTHING_LISTED)
             self.item_label.setText("")
             return
         if row is None:
@@ -707,12 +938,19 @@ class ProofreadingWidget(QWidget):
         tracks = " & ".join(str(t) for t in item.track_ids)
         t0, t1 = item.time_range
         self.position_label.setText(f"Item {row + 1} of {n} ({n_open} open) — {status}")
-        lines = "<br>".join(html.escape(self._link_values(link)) for link in item.links)
+        shown = item.links[:PANEL_LINKS]
+        lines = [html.escape(self._link_values(link)) for link in shown]
+        if len(item.links) > len(shown):
+            lines.append(f"… and {len(item.links) - len(shown)} more link(s)")
+        if not item.links and item.node is not None:
+            what = f"{item.kind} node" if item.kind else "node"
+            lines.append(html.escape(f"{what.capitalize()} {item.node}"))
+        note = f"<i>{html.escape(item.note)}</i><br>" if item.note else ""
         label = html.escape(info.label if info else item.feature)
         self.item_label.setText(
             f"<b>{label}: {item.score:.2f}</b><br>"
             f"Track{'s' if len(item.track_ids) > 1 else ''} {html.escape(tracks)}, "
-            f"frames {t0}–{t1}<br>{lines}"
+            f"frames {t0}–{t1}<br>{note}{'<br>'.join(lines)}"
         )
 
     # ---------------------------------------------------------------- selection
@@ -774,6 +1012,8 @@ class ProofreadingWidget(QWidget):
             (session.running_changed, self._on_running_changed),
             (session.scores_changed, self._on_scores_changed),
             (session.thresholds_changed, self._sync_threshold),
+            (session.review_settings_changed, self._on_review_settings_changed),
+            (session.settings_changed, self._update_tooltips),
         ):
             with contextlib.suppress(TypeError, RuntimeError):
                 signal.disconnect(slot)

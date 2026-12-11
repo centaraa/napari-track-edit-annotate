@@ -3,7 +3,9 @@ checked on many random tracking solutions and on the shared Tracks fixtures.
 
 Random cases come from seeded numpy generators (no hypothesis in the environment):
 lineages with divisions, frame gaps, unknown sizes, unsorted rows and large,
-non-contiguous node ids, in 1D, 2D and 3D.
+non-contiguous node ids, in 1D, 2D and 3D; optionally with merges (nodes with two
+parents, as a person can make them) and division cascades (a daughter dividing again
+a frame or two later).
 """
 
 from __future__ import annotations
@@ -24,19 +26,35 @@ from napari_track_edit.proofreading import (
     compute_link_scores,
     review_items,
 )
-from napari_track_edit.proofreading.review import SKIP_DIVISIONS
+from napari_track_edit.proofreading.divisions import (
+    CASCADE,
+    DIV_SEP_MIN,
+    DIV_SIZE_SUM,
+)
+from napari_track_edit.proofreading.review import (
+    LIFECYCLE,
+    MISSED_DIVISION,
+    SKIP_DIVISIONS,
+    SUSPICIOUS,
+)
 from napari_track_edit.proofreading.scores import (
+    AMBIGUITY,
     COMBINABLE,
+    REL_STEP,
+    REL_STEP_Z,
     SCORE,
     SIZE_RATIO,
     SIZE_Z,
     STEP,
     STEP_Z,
     SWAP,
+    TRACK_SIZE,
 )
+from napari_track_edit.proofreading.snapshot import CONTINUATION
 from napari_track_edit.proofreading.storage import (
     NEW_NODE,
     NO_PARENT,
+    NODE_FEATURES,
     PARENT0,
     node_key,
     parents_of,
@@ -49,12 +67,17 @@ SEEDS = range(12)
 # ------------------------------------------------------------------ random data
 
 
-def _random_lineages(rng, n_space: int = 2, n_roots: int | None = None):
+def _random_lineages(
+    rng, n_space: int = 2, n_roots: int | None = None, merges: bool = False
+):
     """Nodes (id, time, position, track) and edges of random lineages.
 
     Tracklets move as random walks with an occasional jump, skip a frame now and
-    then, and some end in a division into two daughter tracklets. Node ids are
-    large and not contiguous.
+    then, and some end in a division into two daughter tracklets, some of them very
+    short (a cascade). Node ids are large and not contiguous. With merges, a few
+    track ends (and sometimes a node with a child already) get a link to a node of
+    another track in the next frame that has a parent: a merge, with the track
+    ids funtracks 2.2.1 would leave (the merged node keeps its own).
     """
     n_roots = int(rng.integers(1, 6)) if n_roots is None else n_roots
     nodes: list[tuple[int, int, np.ndarray, int]] = []
@@ -70,7 +93,8 @@ def _random_lineages(rng, n_space: int = 2, n_roots: int | None = None):
         parent, t, pos = todo.pop()
         track = next_track
         next_track += 1
-        length = int(rng.integers(1, 12))
+        # now and then a daughter divides again right away (a cascade)
+        length = int(rng.integers(1, 3 if rng.random() < 0.2 else 12))
         previous = parent
         for _ in range(length):
             next_id += int(rng.integers(1, 1000))
@@ -84,11 +108,40 @@ def _random_lineages(rng, n_space: int = 2, n_roots: int | None = None):
         if len(nodes) < 120 and rng.random() < 0.35:
             for _ in range(2):
                 todo.append((previous, t, pos + rng.normal(0, 1.0, n_space)))
+    if merges:
+        edges += _merge_edges(rng, nodes, edges)
     return nodes, edges
 
 
-def _random_snapshot(rng, n_space: int = 2, sizes: bool = True) -> TracksSnapshot:
-    nodes, edges = _random_lineages(rng, n_space)
+def _merge_edges(rng, nodes, edges) -> list[tuple[int, int]]:
+    """A few extra links into nodes that have a parent already (merges)."""
+    time_of = {node[0]: node[1] for node in nodes}
+    has_parent = {t for _, t in edges}
+    n_children: dict[int, int] = {}
+    for s, _ in edges:
+        n_children[s] = n_children.get(s, 0) + 1
+    added: list[tuple[int, int]] = []
+    existing = set(edges)
+    sources = [n for n, _, _, _ in nodes if n_children.get(n, 0) == 0]
+    sources += [n for n, _, _, _ in nodes if rng.random() < 0.03]
+    for source in rng.permutation(sources)[: int(rng.integers(1, 5))].tolist():
+        targets = [
+            n
+            for n in has_parent
+            if time_of[n] in (time_of[source] + 1, time_of[source] + 2)
+            and (source, n) not in existing
+        ]
+        if targets:
+            target = int(rng.choice(targets))
+            added.append((source, target))
+            existing.add((source, target))
+    return added
+
+
+def _random_snapshot(
+    rng, n_space: int = 2, sizes: bool = True, merges: bool = False
+) -> TracksSnapshot:
+    nodes, edges = _random_lineages(rng, n_space, merges=merges)
     order = rng.permutation(len(nodes))  # rows not sorted by id or time
     nodes = [nodes[i] for i in order]
     edges = [edges[i] for i in rng.permutation(len(edges))]
@@ -132,9 +185,9 @@ def _division_sources(snapshot: TracksSnapshot) -> set[int]:
     return {int(n) for n in snapshot.node_ids[snapshot.n_children > 1]}
 
 
-def _scored(seed: int, n_space: int = 2, sizes: bool = True):
+def _scored(seed: int, n_space: int = 2, sizes: bool = True, merges: bool = False):
     rng = np.random.default_rng(seed)
-    snapshot = _random_snapshot(rng, n_space, sizes)
+    snapshot = _random_snapshot(rng, n_space, sizes, merges)
     settings = _random_settings(rng)
     return rng, snapshot, settings, compute_link_scores(snapshot, settings)
 
@@ -142,12 +195,16 @@ def _scored(seed: int, n_space: int = 2, sizes: bool = True):
 # ------------------------------------------------------------------ scores
 
 
+@pytest.mark.parametrize("merges", [False, True])
 @pytest.mark.parametrize("n_space", [1, 2, 3])
 @pytest.mark.parametrize("seed", SEEDS)
-def test_scores_aligned_with_snapshot_edges(seed, n_space):
+def test_scores_aligned_with_snapshot_edges(seed, n_space, merges):
     """One value per feature and link, row k describing snapshot.edges[k]; the raw
-    values match a per-link computation by hand."""
-    _, snapshot, settings, scores = _scored(seed, n_space, sizes=seed % 2 == 0)
+    values match a per-link computation by hand; links into a merge have no size
+    ratio and no swap, only continuation links a relative step."""
+    _, snapshot, settings, scores = _scored(
+        seed, n_space, sizes=seed % 2 == 0, merges=merges
+    )
     np.testing.assert_array_equal(scores.edges, snapshot.edges)
     assert scores.edges is not snapshot.edges
     assert set(scores.values) == set(FEATURES)
@@ -156,12 +213,20 @@ def test_scores_aligned_with_snapshot_edges(seed, n_space):
 
     rows = _rows(snapshot)
     divisions = _division_sources(snapshot)
+    n_parents = {
+        int(n): int(c)
+        for n, c in zip(snapshot.node_ids, snapshot.n_parents, strict=True)
+    }
     for k, (source, target) in enumerate(snapshot.edges.tolist()):
         s, t = rows[source], rows[target]
         dt = snapshot.times[t] - snapshot.times[s]
         distance = np.linalg.norm(snapshot.positions[t] - snapshot.positions[s])
         assert scores.values[STEP][k] == pytest.approx(distance / dt)
-        if snapshot.sizes is None:
+        assert scores.values[AMBIGUITY][k] >= 0
+        if source in divisions or n_parents[target] > 1:
+            assert math.isnan(scores.values[REL_STEP][k])
+            assert scores.values[SWAP][k] == 0
+        if n_parents[target] > 1 or snapshot.sizes is None:
             assert math.isnan(scores.values[SIZE_RATIO][k])
         else:
             expected = np.log2(snapshot.sizes[t] / snapshot.sizes[s])
@@ -207,9 +272,10 @@ def test_swap_value_is_the_largest_of_its_pairs(seed):
     assert np.all(scores.values[SWAP] >= 0)
 
 
+@pytest.mark.parametrize("merges", [False, True])
 @pytest.mark.parametrize("seed", SEEDS)
-def test_scores_do_not_depend_on_row_or_edge_order(seed):
-    rng, snapshot, settings, scores = _scored(seed)
+def test_scores_do_not_depend_on_row_or_edge_order(seed, merges):
+    rng, snapshot, settings, scores = _scored(seed, merges=merges)
     node_order = rng.permutation(len(snapshot.node_ids))
     edge_order = rng.permutation(len(snapshot.edges))
     shuffled = TracksSnapshot.from_arrays(
@@ -232,18 +298,35 @@ def test_scores_do_not_depend_on_row_or_edge_order(seed):
         np.testing.assert_allclose(
             again.values[key], scores.values[key][edge_order], equal_nan=True
         )
+    # the derived lookups too: per node and per link, whatever the order
+    np.testing.assert_array_equal(
+        shuffled.segment_ids, snapshot.segment_ids[node_order]
+    )
+    np.testing.assert_array_equal(shuffled.n_parents, snapshot.n_parents[node_order])
+    np.testing.assert_array_equal(shuffled.link_kinds, snapshot.link_kinds[edge_order])
+    parent_ids = np.where(
+        snapshot.parent_row >= 0, snapshot.node_ids[snapshot.parent_row], -1
+    )
+    shuffled_parent_ids = np.where(
+        shuffled.parent_row >= 0, shuffled.node_ids[shuffled.parent_row], -1
+    )
+    np.testing.assert_array_equal(shuffled_parent_ids, parent_ids[node_order])
 
 
 # ------------------------------------------------------------------ review list
 
 
-@pytest.mark.parametrize("feature", [SCORE, STEP_Z, STEP, SIZE_Z, SIZE_RATIO])
+@pytest.mark.parametrize("merges", [False, True])
+@pytest.mark.parametrize(
+    "feature",
+    [SCORE, STEP_Z, STEP, SIZE_Z, SIZE_RATIO, REL_STEP, REL_STEP_Z, AMBIGUITY],
+)
 @pytest.mark.parametrize("seed", SEEDS)
-def test_review_items_cover_each_picked_link_once(seed, feature):
+def test_review_items_cover_each_picked_link_once(seed, feature, merges):
     """The items hold every link at or above the threshold exactly once (division
-    links left out of raw-score lists), grouped per track into runs whose frames
+    links left out of raw-score lists), grouped per segment into runs whose frames
     are at most max_gap apart, highest score first."""
-    rng, snapshot, _, scores = _scored(seed)
+    rng, snapshot, _, scores = _scored(seed, merges=merges)
     values = scores.values[feature]
     if feature == SIZE_RATIO:
         values = np.abs(values)
@@ -269,20 +352,26 @@ def test_review_items_cover_each_picked_link_once(seed, feature):
 
     rows = _rows(snapshot)
     value_of = dict(zip(map(tuple, snapshot.edges.tolist()), values, strict=True))
-    by_track: dict[int, list[tuple[int, int, int]]] = {}
+    segment_of = dict(
+        zip(map(tuple, snapshot.edges.tolist()), snapshot.link_segments, strict=True)
+    )
+    by_segment: dict[int, list[tuple[int, int, int]]] = {}
     for item in items:
         assert item.feature == feature
         times = [int(snapshot.times[rows[s]]) for s, _ in item.links]
         assert times == sorted(times)
         assert all(b - a <= max_gap for a, b in zip(times, times[1:], strict=False))
-        for _, target in item.links:
-            assert snapshot.track_ids[rows[target]] == item.track_id
+        (segment,) = {segment_of[link] for link in item.links}
+        for source, target in item.links:
+            # the track of the target; of the source for a link into a merge
+            node = source if snapshot.n_parents[rows[target]] > 1 else target
+            assert snapshot.track_ids[rows[node]] == item.track_id
         assert item.score == pytest.approx(max(value_of[link] for link in item.links))
         end = max(int(snapshot.times[rows[t]]) for _, t in item.links)
         assert item.time_range == (times[0], end)
-        by_track.setdefault(item.track_id, []).append((times[0], times[-1], 0))
-    # items of one track are separate runs: more than max_gap frames apart
-    for runs in by_track.values():
+        by_segment.setdefault(segment, []).append((times[0], times[-1], 0))
+    # items of one segment are separate runs: more than max_gap frames apart
+    for runs in by_segment.values():
         runs.sort()
         for (_, last, _), (first, _, _) in zip(runs, runs[1:], strict=False):
             assert first - last > max_gap
@@ -290,11 +379,91 @@ def test_review_items_cover_each_picked_link_once(seed, feature):
     assert scores_in_order == sorted(scores_in_order, reverse=True)
 
 
+#: The lists that are not one item per run of links on a segment, each at a
+#: threshold that lists much (the lowest for "above", high for "below").
+GROUPED_LISTS = {
+    TRACK_SIZE: 0.0,
+    SUSPICIOUS: 0.0,
+    DIV_SEP_MIN: 100.0,
+    DIV_SIZE_SUM: 0.0,
+    CASCADE: 50.0,
+    MISSED_DIVISION: 0.0,
+    LIFECYCLE: 1.0,
+}
+
+
+@pytest.mark.parametrize("merges", [False, True])
+@pytest.mark.parametrize("feature", list(GROUPED_LISTS))
 @pytest.mark.parametrize("seed", SEEDS)
-def test_swap_items_cover_each_picked_pair_once(seed):
+def test_grouped_lists_hold_each_link_at_most_once(seed, feature, merges):
+    """Every list built per division, cascade, segment or node: each link of the
+    snapshot in at most one item, worst first, node-level items about nodes of
+    the snapshot (and only those have no links), and the same items whatever the
+    order of the rows and links."""
+    rng, snapshot, settings, scores = _scored(seed, merges=merges)
+    threshold = GROUPED_LISTS[feature]
+    items = review_items(snapshot, scores, feature, threshold)
+    edges = set(map(tuple, snapshot.edges.tolist()))
+    listed = [link for item in items for link in item.links]
+    assert len(listed) == len(set(listed))
+    assert set(listed) <= edges
+    nodes = set(snapshot.node_ids.tolist())
+    for item in items:
+        assert item.feature == feature
+        assert set(item.nodes) <= nodes
+        if not item.links:
+            assert item.node in nodes
+            assert item.review_nodes == (item.node,)
+        else:
+            assert item.review_nodes == item.targets
+    severity = [item.severity for item in items]
+    assert severity == sorted(severity, reverse=True)
+    if feature in (DIV_SEP_MIN, DIV_SIZE_SUM, SUSPICIOUS):
+        # one item per division, with all its links
+        for item in items:
+            (mother,) = {s for s, _ in item.links}
+            rows = _rows(snapshot)
+            assert len(item.links) == snapshot.n_children[rows[mother]]
+
+    node_order = rng.permutation(len(snapshot.node_ids))
+    shuffled = TracksSnapshot.from_arrays(
+        node_ids=snapshot.node_ids[node_order],
+        times=snapshot.times[node_order],
+        positions=snapshot.positions[node_order],
+        track_ids=snapshot.track_ids[node_order],
+        edges=snapshot.edges[rng.permutation(len(snapshot.edges))],
+        has_scale=True,
+        diameters=None
+        if snapshot.diameters is None
+        else snapshot.diameters[node_order],
+        sizes=None if snapshot.sizes is None else snapshot.sizes[node_order],
+        default_diameter=snapshot.default_diameter,
+        diameter_window=snapshot.diameter_window,
+    )
+    again = review_items(
+        shuffled, compute_link_scores(shuffled, settings), feature, threshold
+    )
+
+    def key(found):
+        return sorted(
+            (
+                repr(sorted(item.units)),
+                round(item.score, 6),
+                item.note,
+                tuple(sorted(item.context_nodes)),
+            )
+            for item in found
+        )
+
+    assert key(again) == key(items)
+
+
+@pytest.mark.parametrize("merges", [False, True])
+@pytest.mark.parametrize("seed", SEEDS)
+def test_swap_items_cover_each_picked_pair_once(seed, merges):
     """Every pair at or above the threshold is in exactly one item, with both its
     tracks; an item's pairs are of the same two tracks over consecutive frames."""
-    rng, snapshot, _, scores = _scored(seed)
+    rng, snapshot, _, scores = _scored(seed, merges=merges)
     pairs = scores.swap_pairs
     if len(pairs) == 0:
         pytest.skip("no neighbouring tracks")
@@ -407,7 +576,7 @@ def _assert_qc_in_only_for_original_links(
     values in qc_in_*; any other node keeps what it had (``before``; NaN if None)."""
     original = _node_table(tracks, PARENT0)
     edge_row = {tuple(e): k for k, e in enumerate(scores.edges.tolist())}
-    for feature in FEATURES:
+    for feature in NODE_FEATURES:
         stored = _node_table(tracks, node_key(feature))
         for node, parent in original.items():
             parent = NEW_NODE if parent is None else int(parent)
@@ -426,7 +595,7 @@ def _assert_qc_in_only_for_original_links(
 
 
 def _qc_in(tracks: Tracks) -> dict[str, dict[int, float]]:
-    return {f: _node_table(tracks, node_key(f)) for f in FEATURES}
+    return {f: _node_table(tracks, node_key(f)) for f in NODE_FEATURES}
 
 
 @pytest.mark.parametrize("n_space", [2, 3])
@@ -459,7 +628,7 @@ def test_qc_in_only_for_original_links_and_live_writes_keep_them(seed, n_space):
     live = compute_link_scores(now, ScoreSettings(step_floor=0.3))
     write_link_scores(tracks, live, nodes=False)
     after = _qc_in(tracks)
-    for key in FEATURES:
+    for key in NODE_FEATURES:
         for node, value in after[key].items():
             np.testing.assert_allclose(
                 value, stored[key].get(node, math.nan), equal_nan=True
@@ -535,3 +704,40 @@ def test_full_pipeline_on_tracks(request, name, voxel):
     assert set_baseline(tracks, snapshot)
     write_link_scores(tracks, scores)
     _assert_qc_in_only_for_original_links(tracks, scores)
+
+
+# ------------------------------------------------------------------ segments
+
+
+@pytest.mark.parametrize("merges", [False, True])
+@pytest.mark.parametrize("seed", SEEDS)
+def test_segments_are_chains_of_continuation_links(seed, merges):
+    """Continuation links join nodes of one segment, every other link joins two
+    segments; a segment has one node per frame and is named by its earliest node;
+    without merges, segments are the tracks' tracklets."""
+    _, snapshot, _, _ = _scored(seed, merges=merges)
+    segments = snapshot.segment_ids
+    same = segments[snapshot.source_rows] == segments[snapshot.target_rows]
+    np.testing.assert_array_equal(same, snapshot.link_kinds == CONTINUATION)
+    keys = list(zip(segments.tolist(), snapshot.times.tolist(), strict=True))
+    assert len(set(keys)) == len(keys)
+    rows = _rows(snapshot)
+    for segment in np.unique(segments).tolist():
+        members = np.flatnonzero(segments == segment)
+        first = members[np.argmin(snapshot.times[members])]
+        assert snapshot.node_ids[first] == segment
+        assert rows[segment] == first
+    if not merges:
+        # one segment per track and one track per segment
+        pairs = set(zip(segments.tolist(), snapshot.track_ids.tolist(), strict=True))
+        assert len(pairs) == len(set(segments.tolist()))
+        assert len(pairs) == len(set(snapshot.track_ids.tolist()))
+
+
+def test_random_merges_happen():
+    """The merge cases above do have merges (most seeds), into nodes that keep one
+    track id with their other parent's branch or not."""
+    with_merges = [
+        (_scored(seed, merges=True)[1].n_parents >= 2).any() for seed in SEEDS
+    ]
+    assert sum(with_merges) >= len(SEEDS) // 2

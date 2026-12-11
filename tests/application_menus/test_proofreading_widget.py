@@ -31,6 +31,7 @@ from qtpy.QtCore import Qt
 
 from napari_track_edit.application_menus import proofreading_session
 from napari_track_edit.application_menus.proofreading_session import (
+    LIST_KEYS,
     SCORE_INFO,
     ProofreadingSession,
 )
@@ -44,13 +45,15 @@ from napari_track_edit.data_views.views.table.custom_table_widget import (
 from napari_track_edit.data_views.views_coordinator.groups import CollectionWidget
 from napari_track_edit.data_views.views_coordinator.tracks_viewer import TracksViewer
 from napari_track_edit.proofreading import (
-    FEATURES,
     ReviewItem,
     ScoringStopped,
     review_items,
 )
 from napari_track_edit.proofreading.scores import (
+    AMBIGUITY,
     MAD_TO_SD,
+    REL_STEP,
+    REL_STEP_Z,
     SCORE,
     SIZE_RATIO,
     SIZE_Z,
@@ -60,6 +63,7 @@ from napari_track_edit.proofreading.scores import (
 )
 from napari_track_edit.proofreading.storage import (
     INTERESTING,
+    NODE_FEATURES,
     NOTE,
     PARENT0,
     QC_FEATURES,
@@ -69,7 +73,7 @@ from napari_track_edit.proofreading.storage import (
 )
 
 _SCORE, _FEATURE, _FRAMES, _TRACK, _STATUS = range(len(COLUMNS))
-KEYS = list(SCORE_INFO)
+KEYS = list(LIST_KEYS)  # the "List by" options, in order
 
 N_FRAMES = 11
 # x positions per frame (1 px/frame, y fixed per track)
@@ -161,11 +165,18 @@ def _make_widget(make_napari_viewer, qtbot, tracks: Tracks | None, table=False):
 
 
 def _pixel_units(session: ProofreadingSession) -> None:
-    """Voxel size 1 and a diameter of 10 px everywhere: distances in pixels."""
+    """Voxel size 1 and a diameter of 10 px everywhere: distances in pixels.
+
+    qc_score from the step and size z-scores only, as these tests were written
+    for: with two tracks alone, the local drift is the mean of their motions, so
+    the relative step z-score (combined by default since 2026-12-10) also flags
+    the link after the jumps.
+    """
     for i in range(3):
         session.set_voxel(i, 1.0)
     session.set_option("per_frame", False)
     session.set_option("diameter", 10.0)
+    session.update_settings(combine=(STEP_Z, SIZE_Z))
 
 
 @pytest.fixture
@@ -272,7 +283,7 @@ def test_layout_before_run(widget_with_tracks):
         KEYS
     )
     assert [widget.review_by.itemText(i) for i in range(widget.review_by.count())] == [
-        info.label for info in SCORE_INFO.values()
+        SCORE_INFO[key].label for key in KEYS
     ]
     assert widget.review_by.currentData() == SCORE
     assert widget.threshold.value() == pytest.approx(3.0)
@@ -402,10 +413,13 @@ def test_run_fills_list(widget_with_tracks, qtbot):
     ]
     tooltip = widget.model.data(widget.model.index(1, _SCORE), Qt.ToolTipRole)
     assert tooltip == "2 link(s): 5→6, 6→7"
-    # the score type's tooltip says what the score is
+    # the score type's tooltip says what the score is, and its suspicious side
     assert (
         widget.model.data(widget.model.index(1, _FEATURE), Qt.ToolTipRole)
-        == SCORE_INFO[SCORE].tooltip
+        == SCORE_INFO[SCORE].full_tooltip
+    )
+    assert SCORE_INFO[SCORE].full_tooltip.endswith(
+        "High values are suspicious: listed at or above the threshold."
     )
     assert widget.model.data(widget.model.index(0, _SCORE), Qt.EditRole) is None
     assert widget.model.data(widget.model.index(-1, _SCORE)) is None
@@ -792,21 +806,32 @@ def test_go_to_next_skips_reviewed_and_changed(after_run, qtbot):
 # ------------------------------------------------------------------ panel
 
 
-def _link_line(link, step, step_z, size="–", swap="0.00") -> str:
+def _link_line(link, step, step_z, size="–", swap="0.00", scores=None) -> str:
+    """The panel's line of a link; the relative step and the ambiguity as scored."""
+    rel_step = rel_step_z = ambiguity = "–"
+    if scores is not None:
+        (k,) = np.flatnonzero(
+            (scores.edges[:, 0] == link[0]) & (scores.edges[:, 1] == link[1])
+        )
+        rel_step = f"{scores.values[REL_STEP][k]:.2f}"
+        rel_step_z = f"{scores.values[REL_STEP_Z][k]:.1f}"
+        ambiguity = f"{scores.values[AMBIGUITY][k]:.2f}"
     return (
-        f"{link[0]}→{link[1]}: step {step} µm/frame (z {step_z}), size {size}, "
-        f"swap {swap}"
+        f"{link[0]}→{link[1]}: step {step} µm/frame (z {step_z}), relative step "
+        f"{rel_step} × diameter/frame (z {rel_step_z}), size {size}, swap {swap}, "
+        f"ambiguity {ambiguity}"
     )
 
 
 def test_panel_shows_item_and_link_values(after_run):
     widget, _, tracks = after_run
+    scores = widget.session.scores
     assert widget.position_label.text() == "Item 1 of 2 (2 open) — open"
     track = tracks.get_track_id(17)
     assert widget.item_label.text() == (
         f"<b>Largest z-score: {STEP_Z_STEP:.2f}</b><br>"
         f"Track {track}, frames 4–5<br>"
-        + _link_line(STEP_LINK, "31.0", f"{STEP_Z_STEP:.1f}")
+        + _link_line(STEP_LINK, "31.0", f"{STEP_Z_STEP:.1f}", scores=scores)
     )
     for button in (
         widget.previous_button,
@@ -823,9 +848,9 @@ def test_panel_shows_item_and_link_values(after_run):
     assert widget.item_label.text() == (
         f"<b>Largest z-score: {STEP_Z_OUT:.2f}</b><br>"
         f"Track {track}, frames 4–6<br>"
-        + _link_line(JUMP_BACK_LINKS[0], "20.0", f"{STEP_Z_OUT:.1f}")
+        + _link_line(JUMP_BACK_LINKS[0], "20.0", f"{STEP_Z_OUT:.1f}", scores=scores)
         + "<br>"
-        + _link_line(JUMP_BACK_LINKS[1], "18.0", f"{STEP_Z_BACK:.1f}")
+        + _link_line(JUMP_BACK_LINKS[1], "18.0", f"{STEP_Z_BACK:.1f}", scores=scores)
     )
 
 
@@ -836,7 +861,7 @@ def test_panel_shows_size_change(make_napari_viewer, qtbot):
     _pixel_units(widget.session)
     _run(widget, qtbot)
     # same size everywhere: ratio 1 (log2 0), z 0; the list's |log2 ratio| shown too
-    assert "size ×1.00 (log2 0.00, z 0.0)," in widget.item_label.text()
+    assert "size ×1.00 (log2 +0.00, z 0.0)," in widget.item_label.text()
 
 
 def test_panel_without_selection_counts_open_items(after_run):
@@ -1055,7 +1080,7 @@ def test_first_run_refreshes_and_later_runs_patch_table(
     assert len(updates) == 1
     assert refreshes == []
     assert rebuilt == []
-    assert {name for name, _ in patched} == {node_key(f) for f in FEATURES}
+    assert {name for name, _ in patched} == {node_key(f) for f in NODE_FEATURES}
     assert dict(patched)[column][17] == pytest.approx(STEP_Z_STEP / 2)
     new_value = tracks.get_node_attr(17, column)
     assert new_value == pytest.approx(STEP_Z_STEP / 2)
@@ -1718,8 +1743,11 @@ def test_thresholds_kept_per_score_when_switching_list_by(after_run):
     shows it again and lists by it."""
     widget, _, _ = after_run
     session = widget.session
+    # within each list's range and decimals (ScoreInfo.clamp: whole frames, a
+    # shrink for the missed divisions)
     chosen = {
-        key: SCORE_INFO[key].threshold + 0.25 * (i + 1) for i, key in enumerate(KEYS)
+        key: SCORE_INFO[key].clamp(SCORE_INFO[key].threshold + 0.25 * (i + 1))
+        for i, key in enumerate(KEYS)
     }
     for key, value in chosen.items():
         widget.review_by.setCurrentIndex(KEYS.index(key))
@@ -1733,8 +1761,39 @@ def test_thresholds_kept_per_score_when_switching_list_by(after_run):
     for key in [*reversed(KEYS), *KEYS]:
         widget.review_by.setCurrentIndex(KEYS.index(key))
         assert widget.threshold.value() == pytest.approx(chosen[key])
-        assert session.thresholds == pytest.approx(chosen)
+        assert {k: session.thresholds[k] for k in chosen} == pytest.approx(chosen)
         expected = review_items(widget.snapshot, widget.scores, key, chosen[key])
         assert sorted(i.links for i in widget.model.items) == sorted(
             i.links for i in expected
         )
+
+
+def test_list_by_relative_step_and_ambiguity(after_run):
+    """The new scores are list options with their own thresholds and units; the
+    lists hold exactly the links at or above the threshold."""
+    widget, _, _ = after_run
+    scores = widget.session.scores
+
+    widget.review_by.setCurrentIndex(KEYS.index(REL_STEP))
+    assert widget.threshold.value() == pytest.approx(1.0)
+    assert widget.threshold.suffix() == " × diameter/frame"
+    assert widget.review_by.currentText() == "Relative step"
+
+    widget.review_by.setCurrentIndex(KEYS.index(AMBIGUITY))
+    assert widget.threshold.value() == pytest.approx(2.0)
+    assert widget.threshold.suffix() == ""
+    for threshold in (0.0, 0.05, 2.0):
+        widget.threshold.setValue(threshold)
+        widget.threshold.editingFinished.emit()
+        listed = {
+            link
+            for r in range(widget.model.rowCount())
+            for link in widget.item_at(r).links
+        }
+        values = scores.values[AMBIGUITY]
+        expected = {
+            tuple(e)
+            for e, v in zip(scores.edges.tolist(), values, strict=True)
+            if v >= threshold
+        }
+        assert listed == expected

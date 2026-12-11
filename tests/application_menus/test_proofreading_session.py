@@ -19,22 +19,44 @@ from funtracks.utils.tracksdata_utils import create_empty_graph
 from napari_track_edit.application_menus import proofreading_session
 from napari_track_edit.application_menus.proofreading_session import (
     DEFAULT_VOXEL_SIZE,
+    LIST_KEYS,
     SCORE_INFO,
     ProofreadingSession,
 )
 from napari_track_edit.data_views.views_coordinator.tracks_viewer import TracksViewer
 from napari_track_edit.proofreading import ScoreSettings, ScoringStopped, TracksSnapshot
+from napari_track_edit.proofreading.divisions import (
+    CASCADE,
+    DIV_CHILDREN,
+    DIV_CYCLE,
+    DIV_SEP_MAX,
+    DIV_SEP_MIN,
+    DIV_SIZE_ASYM,
+    DIV_SIZE_SUM,
+    SKIP,
+)
+from napari_track_edit.proofreading.review import (
+    LIFECYCLE,
+    MISSED_DIVISION,
+    SUSPICIOUS,
+    direction_of,
+)
 from napari_track_edit.proofreading.scores import (
+    AMBIGUITY,
     FEATURES,
     MAD_TO_SD,
+    REL_STEP,
+    REL_STEP_Z,
     SCORE,
     SIZE_RATIO,
+    SIZE_VS_SEGMENT,
     SIZE_Z,
     STEP,
     STEP_Z,
     SWAP,
+    TRACK_SIZE,
 )
-from napari_track_edit.proofreading.storage import PARENT0, node_key
+from napari_track_edit.proofreading.storage import NODE_FEATURES, PARENT0, node_key
 
 N_FRAMES = 11
 JUMP_BACK_XS = [10, 11, 12, 13, 14, 34, 16, 17, 18, 19, 20]
@@ -150,12 +172,57 @@ def _wait_rescored(qtbot, session, scores) -> None:
 
 
 def test_score_info():
-    assert list(SCORE_INFO) == [SCORE, STEP_Z, STEP, SIZE_Z, SIZE_RATIO, SWAP]
-    assert set(SCORE_INFO) == set(FEATURES)
-    for info in SCORE_INFO.values():
+    # the "List by" options, in order
+    assert list(LIST_KEYS) == [
+        SCORE,
+        STEP_Z,
+        STEP,
+        SIZE_Z,
+        SIZE_RATIO,
+        SWAP,
+        REL_STEP_Z,
+        REL_STEP,
+        AMBIGUITY,
+        TRACK_SIZE,
+        LIFECYCLE,
+        SUSPICIOUS,
+        DIV_SEP_MIN,
+        DIV_SIZE_SUM,
+        CASCADE,
+        MISSED_DIVISION,
+    ]
+    # every link feature has an entry (a histogram); the lists that are not one
+    # score per link have none
+    lists_only = {LIFECYCLE, SUSPICIOUS, CASCADE, MISSED_DIVISION}
+    assert set(SCORE_INFO) == set(FEATURES) | lists_only
+    assert {k for k, info in SCORE_INFO.items() if not info.listed} == {
+        SIZE_VS_SEGMENT,
+        DIV_SIZE_ASYM,
+        DIV_SEP_MAX,
+        DIV_CYCLE,
+        DIV_CHILDREN,
+        SKIP,
+    }
+    for key, info in SCORE_INFO.items():
+        # the direction is the review module's (direction_of)
+        assert info.direction == direction_of(key), key
+        assert info.direction_text in info.full_tooltip
+        if key in lists_only:
+            assert info.hist_range is None
+            continue
         low, high = info.hist_range
         assert low < high
         assert low <= info.threshold <= high
+    # decided defaults (2026-12-10)
+    assert SCORE_INFO[DIV_SEP_MIN].threshold == 0.75
+    assert SCORE_INFO[DIV_SIZE_SUM].threshold == 0.8
+    assert SCORE_INFO[CASCADE].threshold == 5.0
+    assert SCORE_INFO[MISSED_DIVISION].threshold == -0.5
+    assert SCORE_INFO[TRACK_SIZE].threshold == 1.5
+    assert SCORE_INFO[LIFECYCLE].threshold == 5.0
+    assert SCORE_INFO[SIZE_RATIO].comparison == "|value| at least"
+    assert SCORE_INFO[DIV_SEP_MIN].comparison == "below"
+    assert SCORE_INFO[STEP].comparison == "at least"
     assert DEFAULT_VOXEL_SIZE == (1.0, 0.26, 0.26)
 
 
@@ -1008,7 +1075,7 @@ def _qc_in_columns(tracks) -> dict[str, list]:
             "nan" if isinstance(v, float) and math.isnan(v) else v
             for v in tracks.get_nodes_attr(nodes, node_key(key))
         ]
-        for key in FEATURES
+        for key in NODE_FEATURES
     }
 
 

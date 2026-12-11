@@ -5,18 +5,32 @@ Per link (edge attributes, saved with the links that still exist):
 
 Per node (node attributes, saved with every node):
     - ``qc_in_<feature>``: the scores of the node's original incoming link, the one
-      from qc_parent0. Every node has at most one incoming link, so this mapping is
-      unambiguous. They are written only from a full scoring and only for a link
+      from qc_parent0, for the features in NODE_FEATURES only (those the review
+      lists are built from, to see them in the Table). The classifier-only features
+      (qc_size_vs_segment, qc_div_children, qc_div_size_asym, qc_div_sep_max,
+      qc_div_cycle, qc_skip) are edge attributes only: every node column is written
+      on the main thread after each full scoring, so fewer columns keep it fast,
+      and training recomputes the features on the original tracking anyway. Only
+      nodes with one original parent get them, so the mapping is unambiguous (a
+      merge node, with several, gets none: its links keep their scores as edge
+      attributes). They are written only from a full scoring and only for a link
       whose source is the node's qc_parent0, whatever the node's link is now: a
       changed link keeps the values of the original link, so that a deleted link's
       scores survive in the geff together with its label, and the links a user made
       (to new nodes, or other parents) never get qc_in_*.
     - ``qc_parent0`` (int): the node's parent when proofreading started: -1 for no
-      parent, -2 for nodes added later. Written once, from the first run's snapshot,
-      and kept across sessions. It is the ground truth: comparing it with the current
-      parent tells whether the original link was kept or changed (see link_status),
-      however the change was made, undone or redone.
-    - ``qc_reviewed`` (bool, annotation): a person looked at the node's incoming link.
+      parent, -2 for nodes added later, -3 for a node that had several parents (a
+      merge). Written once, from the first run's snapshot, and kept across
+      sessions. link_status compares it with the current parent; the review UI
+      does not use it (its status is set-based, see existing_links). The full
+      ground truth for training comes from comparing the original tracking with
+      the corrected one (proofreading.compare).
+    - ``qc_reviewed`` (bool, annotation): a person looked at the node's incoming
+      link (link-level review items).
+    - ``qc_start_reviewed`` / ``qc_end_reviewed`` (bool, annotation): a person
+      confirmed the node as a real track start / end ("Track starts and ends").
+    - ``qc_node_reviewed`` (bool, annotation): a person confirmed a one-node
+      segment ("Segment size" items without links of their own).
     - ``qc_interesting`` (bool, annotation): biologically interesting.
     - ``qc_note`` (str, annotation): free text.
 
@@ -35,20 +49,63 @@ import numpy as np
 import tracksdata as td
 from funtracks.data_model import Tracks
 
-from napari_track_edit.proofreading.scores import FEATURES, LinkScores
+from napari_track_edit.proofreading.divisions import DIV_SEP_MIN, DIV_SIZE_SUM
+from napari_track_edit.proofreading.scores import (
+    AMBIGUITY,
+    FEATURES,
+    REL_STEP,
+    REL_STEP_Z,
+    SCORE,
+    SIZE_RATIO,
+    SIZE_Z,
+    STEP,
+    STEP_Z,
+    SWAP,
+    TRACK_SIZE,
+    LinkScores,
+)
 from napari_track_edit.proofreading.snapshot import TracksSnapshot
 
 PARENT0 = "qc_parent0"
 REVIEWED = "qc_reviewed"
+#: Node-level reviews, kept apart from qc_reviewed (which is about the node's
+#: incoming link): a track start confirmed, a track end confirmed, a one-node
+#: segment confirmed ("Track starts and ends" and "Segment size" items).
+START_REVIEWED = "qc_start_reviewed"
+END_REVIEWED = "qc_end_reviewed"
+NODE_REVIEWED = "qc_node_reviewed"
 INTERESTING = "qc_interesting"
 NOTE = "qc_note"
 
 NO_PARENT = -1
 NEW_NODE = -2
+#: qc_parent0 (and parents_of) of a node with several parents: a merge.
+SEVERAL_PARENTS = -3
 
 KEPT = "kept"
 CHANGED = "changed"
 NEW = "new"
+#: link_status of a node that had several parents and still has, when its original
+#: parents are not recorded (no qc_parents0, e.g. a baseline from an older version).
+UNRECORDED = "unrecorded"
+
+
+#: Link features that are also written to the links' target nodes (qc_in_*); the
+#: others are edge attributes only (see the module docstring).
+NODE_FEATURES = (
+    STEP,
+    STEP_Z,
+    SIZE_RATIO,
+    SIZE_Z,
+    SWAP,
+    REL_STEP,
+    REL_STEP_Z,
+    AMBIGUITY,
+    TRACK_SIZE,
+    DIV_SIZE_SUM,
+    DIV_SEP_MIN,
+    SCORE,
+)
 
 
 def node_key(feature: str) -> str:
@@ -59,9 +116,12 @@ def node_key(feature: str) -> str:
 # key -> (feature_type, value_type, default, editable annotation in the Table)
 QC_FEATURES: dict[str, tuple[str, str, object, bool]] = {
     **{f: ("edge", "float", float("nan"), False) for f in FEATURES},
-    **{node_key(f): ("node", "float", float("nan"), False) for f in FEATURES},
+    **{node_key(f): ("node", "float", float("nan"), False) for f in NODE_FEATURES},
     PARENT0: ("node", "int", NEW_NODE, False),
     REVIEWED: ("node", "bool", False, True),
+    START_REVIEWED: ("node", "bool", False, True),
+    END_REVIEWED: ("node", "bool", False, True),
+    NODE_REVIEWED: ("node", "bool", False, True),
     INTERESTING: ("node", "bool", False, True),
     NOTE: ("node", "str", "", True),
 }
@@ -188,7 +248,8 @@ def _edge_arrays(tracks: Tracks) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
 
 
 def parents_of(tracks: Tracks, nodes: Sequence[int] | None = None) -> dict[int, int]:
-    """Current parent of nodes in the solution (NO_PARENT for roots).
+    """Current parent of nodes in the solution: NO_PARENT for roots,
+    SEVERAL_PARENTS for a merge node (never one of its parents picked at random).
 
     Args:
         tracks: The tracks.
@@ -203,12 +264,61 @@ def parents_of(tracks: Tracks, nodes: Sequence[int] | None = None) -> dict[int, 
     links = _links(tracks)
     if len(links) and len(wanted):
         hit = np.isin(links[:, 1], wanted)
-        parents.update(zip(links[hit, 1].tolist(), links[hit, 0].tolist(), strict=True))
+        targets, sources = links[hit, 1], links[hit, 0]
+        unique, counts = np.unique(targets, return_counts=True)
+        several = np.isin(targets, unique[counts > 1])
+        sources = np.where(several, SEVERAL_PARENTS, sources)
+        parents.update(zip(targets.tolist(), sources.tolist(), strict=True))
     return parents
 
 
+def current_links(tracks: Tracks) -> np.ndarray:
+    """(E, 2) source and target of every link of the solution now."""
+    return _links(tracks)
+
+
+def existing_links(
+    tracks: Tracks, links: np.ndarray | Sequence, current: np.ndarray | None = None
+) -> np.ndarray:
+    """Whether each (source, target) link is in the solution now.
+
+    By membership in the current set of links, so that it holds for any number of
+    parents and children (unlike comparing with "the" parent of the target).
+
+    Args:
+        tracks: The tracks.
+        links: The links to look up.
+        current: current_links(tracks), if already read.
+    """
+    links = np.asarray(links, dtype=np.int64).reshape(-1, 2)
+    return _pair_index(links, _links(tracks) if current is None else current) >= 0
+
+
+def snapshot_around(
+    tracks: Tracks, nodes: Iterable[int], current: np.ndarray | None = None
+) -> TracksSnapshot:
+    """The nodes that still exist and every link touching them now, as a snapshot
+    without positions: enough for their degrees (e.g. lifecycle.still_open), and far
+    cheaper than a full snapshot.
+
+    Args:
+        tracks: The tracks.
+        nodes: The nodes.
+        current: current_links(tracks), if already read.
+    """
+    alive = np.asarray(existing_nodes(tracks, nodes), dtype=np.int64)
+    links = _links(tracks) if current is None else current
+    touching = links[np.isin(links[:, 0], alive) | np.isin(links[:, 1], alive)]
+    ids = np.unique(np.concatenate([alive, touching.ravel()]))
+    n = len(ids)
+    return TracksSnapshot.from_arrays(
+        ids, np.zeros(n, dtype=np.int64), np.zeros((n, 1)), np.zeros(n), touching
+    )
+
+
 def set_baseline(tracks: Tracks, snapshot: TracksSnapshot | None = None) -> bool:
-    """Record every node's parent in qc_parent0, if not done before.
+    """Record every node's parent in qc_parent0, if not done before (-3 for a node
+    with several parents: a merge).
 
     Args:
         tracks: The tracks.
@@ -227,10 +337,11 @@ def set_baseline(tracks: Tracks, snapshot: TracksSnapshot | None = None) -> bool
     if snapshot is None:
         parents = parents_of(tracks)
     else:
-        rows = snapshot.parent_row
+        rows = snapshot.parent_row  # -1 for roots and for merge nodes
         parent_ids = np.where(
             rows >= 0, snapshot.node_ids[np.maximum(rows, 0)], NO_PARENT
         )
+        parent_ids[snapshot.n_parents >= 2] = SEVERAL_PARENTS
         alive = np.isin(snapshot.node_ids, np.asarray(tracks.graph_solution.node_ids()))
         parents = dict(
             zip(
@@ -252,8 +363,14 @@ def link_status(
     """Whether each node's original incoming link was kept or changed.
 
     "kept": the node has the same parent as at the baseline (also: still no parent).
-    "changed": a different parent, or none any more, or a parent where there was none.
-    "new": the node was added after the baseline. Deleted nodes are left out.
+    "changed": a different parent, or none any more, or a parent where there was
+    none, or several now (a merge) where there was one.
+    "new": the node was added after the baseline.
+    "unrecorded": the node had several parents (a merge) and still has several;
+    which ones is not recorded, so whether they changed is unknown (the full ground
+    truth comes from proofreading.compare). Deleted nodes are left out.
+
+    Not used by the review UI, whose status is set-based (existing_links).
 
     Args:
         tracks: The tracks.
@@ -270,12 +387,15 @@ def link_status(
         nodes = list(dict.fromkeys(int(n) for n in nodes if int(n) in parents))
     if not nodes:
         return {}
-    originals = tracks.get_nodes_attr(nodes, PARENT0)
+    originals = [
+        NEW_NODE if v is None else int(v) for v in tracks.get_nodes_attr(nodes, PARENT0)
+    ]
     status = {}
     for node, original in zip(nodes, originals, strict=True):
-        original = NEW_NODE if original is None else int(original)
         if original == NEW_NODE:
             status[node] = NEW
+        elif original == SEVERAL_PARENTS and parents.get(node) == SEVERAL_PARENTS:
+            status[node] = UNRECORDED
         elif parents.get(node, NO_PARENT) == original:
             status[node] = KEPT
         else:
@@ -372,13 +492,14 @@ def write_edge_scores(
 def write_node_scores(
     tracks: Tracks, scores: LinkScores
 ) -> tuple[np.ndarray, dict[str, np.ndarray]]:
-    """Write the scores to the links' target nodes (qc_in_*), for original links only.
+    """Write the scores to the links' target nodes (qc_in_*), for original links only
+    and for the features in NODE_FEATURES only.
 
     A node gets the values of a scored link only if the link's source is the node's
     qc_parent0, whatever its current link: a node whose link was changed keeps the
     qc_in_* of its original link (also when the change was made while the scoring
-    ran), and nodes added later (qc_parent0 -2) never get any. Nothing is written
-    without a baseline (qc_parent0).
+    ran), and nodes added later (qc_parent0 -2) or with several original parents
+    (-3, a merge) never get any. Nothing is written without a baseline (qc_parent0).
 
     Returns:
         The nodes written and their values per node attribute, for a light refresh.
@@ -399,7 +520,9 @@ def write_node_scores(
     targets = score_targets[keep]
     if len(targets) == 0:
         return empty
-    values = {node_key(f): v[keep] for f, v in scores.values.items()}
+    values = {
+        node_key(f): v[keep] for f, v in scores.values.items() if f in NODE_FEATURES
+    }
     tracks._set_nodes_attrs(
         targets.tolist(), {key: column.tolist() for key, column in values.items()}
     )

@@ -11,6 +11,9 @@ from funtracks.utils.tracksdata_utils import create_empty_graph
 
 from napari_track_edit.proofreading import TracksSnapshot
 from napari_track_edit.proofreading.snapshot import (
+    CONTINUATION,
+    DIVISION,
+    MERGE,
     diameters_from_sizes,
     node_diameters,
     node_sizes,
@@ -719,3 +722,247 @@ def test_diameters_at_unknown_and_empty_times():
         snapshot.diameters_at([0, 1, 2, 99, -1]), [10, 7, 30, 7, 7]
     )
     assert snapshot.diameters_at(np.zeros(0)).shape == (0,)
+
+
+# ------------------------------------------------------------------ link kinds
+
+
+# Two tracks joined by a merge (as a person can make it), then a division:
+#
+#   1 -> 2 \
+#            5 -> 6 -> 7 -> 8 -> 9
+#   3 -> 4 /             \-> 10 -> 11
+#
+# Track ids as funtracks 2.2.1 gives them when such a graph is loaded: both branches
+# and the merged node in one tracklet, so (track, frame) -> node is not unique.
+MERGE_NODES = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+MERGE_TIMES = [0, 1, 0, 1, 2, 3, 4, 5, 6, 5, 6]
+MERGE_TRACKS = [1, 1, 1, 1, 1, 1, 1, 2, 2, 3, 3]
+MERGE_EDGES = [
+    (1, 2),
+    (2, 5),
+    (3, 4),
+    (4, 5),
+    (5, 6),
+    (6, 7),
+    (7, 8),
+    (8, 9),
+    (7, 10),
+    (10, 11),
+]
+MERGE_KINDS = {
+    (1, 2): CONTINUATION,
+    (2, 5): MERGE,
+    (3, 4): CONTINUATION,
+    (4, 5): MERGE,
+    (5, 6): CONTINUATION,
+    (6, 7): CONTINUATION,
+    (7, 8): DIVISION,
+    (8, 9): CONTINUATION,
+    (7, 10): DIVISION,
+    (10, 11): CONTINUATION,
+}
+MERGE_SEGMENTS = {1: 1, 2: 1, 3: 3, 4: 3, 5: 5, 6: 5, 7: 5, 8: 8, 9: 8, 10: 10, 11: 10}
+
+
+def _merge_snapshot(rng=None) -> TracksSnapshot:
+    """The merge graph above; rows and edges shuffled with rng."""
+    n, e = len(MERGE_NODES), len(MERGE_EDGES)
+    rows = np.arange(n) if rng is None else rng.permutation(n)
+    links = np.arange(e) if rng is None else rng.permutation(e)
+    return TracksSnapshot.from_arrays(
+        node_ids=np.array(MERGE_NODES)[rows],
+        times=np.array(MERGE_TIMES)[rows],
+        positions=np.array(MERGE_NODES, dtype=float)[rows],
+        track_ids=np.array(MERGE_TRACKS)[rows],
+        edges=np.array(MERGE_EDGES)[links],
+    )
+
+
+def _by_node(snapshot: TracksSnapshot, values) -> dict[int, int]:
+    return dict(
+        zip(snapshot.node_ids.tolist(), np.asarray(values).tolist(), strict=True)
+    )
+
+
+def _by_link(snapshot: TracksSnapshot, values) -> dict[tuple[int, int], int]:
+    return dict(
+        zip(
+            map(tuple, snapshot.edges.tolist()),
+            np.asarray(values).tolist(),
+            strict=True,
+        )
+    )
+
+
+@pytest.mark.parametrize("seed", [None, 0, 1, 2, 3])
+def test_degrees_and_link_kinds_at_a_merge_and_a_division(seed):
+    rng = None if seed is None else np.random.default_rng(seed)
+    snapshot = _merge_snapshot(rng)
+    parents = _by_node(snapshot, snapshot.n_parents)
+    children = _by_node(snapshot, snapshot.n_children)
+    assert parents == {
+        1: 0,
+        2: 1,
+        3: 0,
+        4: 1,
+        5: 2,
+        6: 1,
+        7: 1,
+        8: 1,
+        9: 1,
+        10: 1,
+        11: 1,
+    }
+    assert children == {
+        1: 1,
+        2: 1,
+        3: 1,
+        4: 1,
+        5: 1,
+        6: 1,
+        7: 2,
+        8: 1,
+        9: 0,
+        10: 1,
+        11: 0,
+    }
+    assert _by_link(snapshot, snapshot.link_kinds) == MERGE_KINDS
+    np.testing.assert_array_equal(
+        snapshot.node_ids[snapshot.source_rows], snapshot.edges[:, 0]
+    )
+    np.testing.assert_array_equal(
+        snapshot.node_ids[snapshot.target_rows], snapshot.edges[:, 1]
+    )
+
+
+@pytest.mark.parametrize("seed", [None, 0, 1, 2, 3])
+def test_parent_row_is_the_only_parent_and_independent_of_edge_order(seed):
+    """A merge node has no parent_row (-1, like a root), whatever the order of its
+    links: never "the last link wins"."""
+    rng = None if seed is None else np.random.default_rng(seed)
+    snapshot = _merge_snapshot(rng)
+    parent = {
+        node: (-1 if row < 0 else int(snapshot.node_ids[row]))
+        for node, row in _by_node(snapshot, snapshot.parent_row).items()
+    }
+    assert parent == {
+        1: -1,
+        2: 1,
+        3: -1,
+        4: 3,
+        5: -1,
+        6: 5,
+        7: 6,
+        8: 7,
+        9: 8,
+        10: 7,
+        11: 10,
+    }
+
+
+@pytest.mark.parametrize("seed", [None, 0, 1, 2, 3])
+def test_segments_split_at_merges_and_divisions(seed):
+    """Segments are chains of continuation links named by their first node; the
+    two branches before the merge are two segments although they share a track
+    id; a link into a merge belongs to its source's segment, a division link to the
+    daughter's."""
+    rng = None if seed is None else np.random.default_rng(seed)
+    snapshot = _merge_snapshot(rng)
+    assert _by_node(snapshot, snapshot.segment_ids) == MERGE_SEGMENTS
+    assert _by_link(snapshot, snapshot.link_segments) == {
+        (1, 2): 1,
+        (2, 5): 1,
+        (3, 4): 3,
+        (4, 5): 3,
+        (5, 6): 5,
+        (6, 7): 5,
+        (7, 8): 8,
+        (8, 9): 8,
+        (7, 10): 10,
+        (10, 11): 10,
+    }
+    # (segment, frame) -> node is unique, unlike (track, frame)
+    keys = list(
+        zip(snapshot.segment_ids.tolist(), snapshot.times.tolist(), strict=True)
+    )
+    assert len(set(keys)) == len(keys)
+    tracks = list(
+        zip(snapshot.track_ids.tolist(), snapshot.times.tolist(), strict=True)
+    )
+    assert len(set(tracks)) < len(tracks)
+
+
+def test_segments_of_a_division_cascade():
+    """Two divisions two frames apart (a 3-way division made of two): five
+    segments, the middle one two nodes long."""
+    #   1 -> 2 -> 3 -> 5 -> 6
+    #          \       \-> 7
+    #           -> 4 -> 8 -> 9
+    snapshot = TracksSnapshot.from_arrays(
+        node_ids=[1, 2, 3, 4, 5, 6, 7, 8, 9],
+        times=[0, 1, 2, 2, 3, 4, 4, 3, 4],
+        positions=np.zeros(9),
+        track_ids=[1, 1, 2, 3, 2, 4, 5, 3, 3],
+        edges=[(1, 2), (2, 3), (2, 4), (3, 5), (5, 6), (5, 7), (4, 8), (8, 9)],
+    )
+    assert _by_node(snapshot, snapshot.segment_ids) == {
+        1: 1,
+        2: 1,
+        3: 3,
+        5: 3,
+        4: 4,
+        8: 4,
+        9: 4,
+        6: 6,
+        7: 7,
+    }
+    assert set(_by_link(snapshot, snapshot.link_kinds).values()) == {
+        CONTINUATION,
+        DIVISION,
+    }
+    assert (snapshot.n_parents <= 1).all()
+
+
+def test_segment_named_by_its_earliest_node_not_its_smallest_id():
+    snapshot = TracksSnapshot.from_arrays(
+        node_ids=[30, 20, 10],
+        times=[0, 1, 2],
+        positions=np.zeros(3),
+        track_ids=[1, 1, 1],
+        edges=[(30, 20), (20, 10)],
+    )
+    assert snapshot.segment_ids.tolist() == [30, 30, 30]
+
+
+def test_derived_arrays_of_a_snapshot_without_nodes_or_links():
+    empty = TracksSnapshot.from_arrays([], [], np.zeros((0, 2)), [])
+    assert empty.segment_ids.shape == (0,)
+    assert empty.link_kinds.shape == (0,)
+    assert empty.link_segments.shape == (0,)
+    lonely = TracksSnapshot.from_arrays([5, 6], [0, 0], np.zeros(2), [1, 2])
+    assert lonely.segment_ids.tolist() == [5, 6]
+    assert lonely.n_parents.tolist() == [0, 0]
+    assert lonely.parent_row.tolist() == [-1, -1]
+
+
+def test_from_tracks_with_a_merge_loaded_from_a_graph():
+    """A node with two parents, built directly with tracksdata (funtracks refuses
+    to add a second parent, but a loaded graph can have one)."""
+    graph = create_empty_graph(node_attributes=["pos"], ndim=3)
+    positions = dict(zip(MERGE_NODES, MERGE_NODES, strict=True))
+    graph.bulk_add_nodes(
+        nodes=[
+            {"t": t, "pos": [0.0, float(positions[n])], "solution": True}
+            for n, t in zip(MERGE_NODES, MERGE_TIMES, strict=True)
+        ],
+        indices=MERGE_NODES,
+    )
+    graph.bulk_add_edges(
+        [{"source_id": s, "target_id": t, "solution": True} for s, t in MERGE_EDGES]
+    )
+    graph._update_metadata(shape=(7, 20, 20))
+    tracks = Tracks(graph=graph, ndim=3, time_attr="t")
+    snapshot = TracksSnapshot.from_tracks(tracks)
+    assert _by_node(snapshot, snapshot.segment_ids) == MERGE_SEGMENTS
+    assert _by_link(snapshot, snapshot.link_kinds) == MERGE_KINDS

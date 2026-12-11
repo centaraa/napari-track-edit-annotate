@@ -26,14 +26,24 @@ from napari_track_edit.application_menus.proofreading_settings_widget import (
 from napari_track_edit.application_menus.proofreading_widget import ProofreadingWidget
 from napari_track_edit.data_views.views_coordinator.tracks_viewer import TracksViewer
 from napari_track_edit.proofreading import ScoreSettings
+from napari_track_edit.proofreading.divisions import CASCADE, DIV_SEP_MIN
+from napari_track_edit.proofreading.review import (
+    LIFECYCLE,
+    MISSED_DIVISION,
+    SUSPICIOUS,
+)
 from napari_track_edit.proofreading.scores import (
+    AMBIGUITY,
     COMBINABLE,
+    REL_STEP,
+    REL_STEP_Z,
     SCORE,
     SIZE_RATIO,
     SIZE_Z,
     STEP,
     STEP_Z,
     SWAP,
+    TRACK_SIZE,
 )
 
 N_FRAMES = 11
@@ -180,9 +190,26 @@ def test_widget_reflects_session_defaults(make_napari_viewer, qtbot):
     assert widget.swap_box.isChecked()
     assert widget.neighbour_dist.value() == pytest.approx(s.neighbour)
     assert widget.swap_floor.value() == pytest.approx(s.swap_floor)
+    assert widget.rel_step_box.isChecked()
+    assert widget.rel_step_floor.value() == pytest.approx(s.rel_step_floor)
+    assert widget.ambiguity_box.isChecked()
+    assert widget.drift_radius.value() == pytest.approx(s.drift_radius)
+    assert widget.drift_links.value() == s.drift_links
+    assert widget.drift_min_links.value() == s.drift_min_links
     assert list(widget.combine_checks) == list(COMBINABLE)
-    assert all(check.isChecked() for check in widget.combine_checks.values())
-    assert set(widget.histograms) == set(SCORE_INFO)
+    # every z-score is combined by default, the relative step's too
+    assert {k: c.isChecked() for k, c in widget.combine_checks.items()} == {
+        STEP_Z: True,
+        SIZE_Z: True,
+        REL_STEP_Z: True,
+    }
+    # a histogram for every score with a range; the lists without one have a
+    # threshold box instead
+    with_range = {k for k, info in SCORE_INFO.items() if info.hist_range}
+    assert set(widget.histograms) == with_range
+    assert set(widget.threshold_spins) == set(SCORE_INFO) - with_range
+    for key, box in widget.threshold_spins.items():
+        assert box.value() == pytest.approx(SCORE_INFO[key].threshold)
     for key, histogram in widget.histograms.items():
         assert histogram.key == key
         assert histogram.line.value() == pytest.approx(SCORE_INFO[key].threshold)
@@ -208,6 +235,12 @@ def test_widget_reflects_changed_session(make_napari_viewer, qtbot):
         combine=(SIZE_Z,),
         neighbour=2.5,
         swap_floor=0.4,
+        rel_step=False,
+        ambiguity=False,
+        rel_step_floor=0.2,
+        drift_radius=4.5,
+        drift_links=6,
+        drift_min_links=2,
     )
     session.set_option("per_frame", False)
     session.set_option("diameter_window", 4)
@@ -233,9 +266,16 @@ def test_widget_reflects_changed_session(make_napari_viewer, qtbot):
     assert not widget.swap_box.isChecked()
     assert widget.neighbour_dist.value() == pytest.approx(2.5)
     assert widget.swap_floor.value() == pytest.approx(0.4)
+    assert not widget.rel_step_box.isChecked()
+    assert not widget.ambiguity_box.isChecked()
+    assert widget.rel_step_floor.value() == pytest.approx(0.2)
+    assert widget.drift_radius.value() == pytest.approx(4.5)
+    assert widget.drift_links.value() == 6
+    assert widget.drift_min_links.value() == 2
     assert {k: c.isChecked() for k, c in widget.combine_checks.items()} == {
         STEP_Z: False,
         SIZE_Z: True,
+        REL_STEP_Z: False,
     }
     assert widget.histograms[STEP_Z].line.value() == pytest.approx(5.0)
 
@@ -252,6 +292,11 @@ def test_widget_reflects_changed_session(make_napari_viewer, qtbot):
         ("size_floor", 0.3, "size_floor"),
         ("neighbour_dist", 1.2, "neighbour"),
         ("swap_floor", 0.3, "swap_floor"),
+        ("rel_step_floor", 0.2, "rel_step_floor"),
+        ("drift_radius", 5.0, "drift_radius"),
+        ("drift_links", 12, "drift_links"),
+        ("drift_min_links", 5, "drift_min_links"),
+        ("segment_size_window", 4, "segment_size_window"),
     ],
 )
 def test_spin_changes_settings(widget_with_tracks, control, value, field):
@@ -264,7 +309,15 @@ def test_spin_changes_settings(widget_with_tracks, control, value, field):
 
 @pytest.mark.parametrize(
     ("box", "field"),
-    [("step_box", "step"), ("size_box", "size"), ("swap_box", "swap")],
+    [
+        ("step_box", "step"),
+        ("size_box", "size"),
+        ("swap_box", "swap"),
+        ("rel_step_box", "rel_step"),
+        ("ambiguity_box", "ambiguity"),
+        ("segment_size_box", "segment_size"),
+        ("divisions_box", "divisions"),
+    ],
 )
 def test_section_switches_change_settings(widget_with_tracks, box, field):
     widget, _ = widget_with_tracks
@@ -318,6 +371,9 @@ def test_proofreading_tab_follows_settings(after_run, qtbot):
     tab = ProofreadingWidget(widget.viewer)
     qtbot.addWidget(tab)
     tab.live.setChecked(False)
+    # by the step z-score (the largest z-score now combines the relative step's
+    # too, whose floor is a setting of its own)
+    tab.review_by.setCurrentIndex(tab.review_by.findData(STEP_Z))
     assert tab.model.rowCount() == 2
     scores = session.scores
 
@@ -333,9 +389,10 @@ def test_proofreading_tab_follows_settings(after_run, qtbot):
 
 def test_histograms_after_run(after_run):
     widget, _ = after_run
-    # steps of 31, 20 and 18 px stand out (z and length); no sizes; no neighbours
+    # steps of 31, 20 and 18 px stand out (z and length); no sizes; no neighbours;
+    # the largest z-score combines the relative step's too, which flags one more
     assert _label(widget, SCORE) == (
-        f"{SCORE_INFO[SCORE].label}: 3 of {N_LINKS} links at or above 3"
+        f"{SCORE_INFO[SCORE].label}: 4 of {N_LINKS} links at or above 3"
     )
     assert _label(widget, STEP_Z) == (
         f"{SCORE_INFO[STEP_Z].label}: 3 of {N_LINKS} links at or above 3"
@@ -347,22 +404,33 @@ def test_histograms_after_run(after_run):
         f"{SCORE_INFO[SIZE_Z].label}: 0 of 0 links at or above 3"
     )
     assert _label(widget, SIZE_RATIO) == (
-        f"{SCORE_INFO[SIZE_RATIO].label}: 0 of 0 links at or above 0.5"
+        f"{SCORE_INFO[SIZE_RATIO].label}: 0 of 0 links with |value| at or above 0.5"
     )
     assert _label(widget, SWAP) == (
         f"{SCORE_INFO[SWAP].label}: 0 of {N_LINKS} links at or above 1"
     )
+    for key in (REL_STEP, AMBIGUITY):
+        assert _label(widget, key).startswith(f"{SCORE_INFO[key].label}: ") and _label(
+            widget, key
+        ).endswith(f" of {N_LINKS} links at or above {SCORE_INFO[key].threshold:g}")
+        assert len(widget.histograms[key].values) == N_LINKS
     step = widget.histograms[STEP]
     assert len(step.values) == N_LINKS
-    x, height = step.bars.opts["x"], step.bars.opts["height"]
-    assert len(x) == len(height) == 60
+    height = step.bin_heights()
+    assert len(height) == 60
+    assert len(step.bars.opts["x"]) + len(step.bad_bars.opts["x"]) == 60
     # log10(count + 1) per bin: 17 steps of 1 px, one each of 18, 20 and 31 (clipped
     # to the range's end)
     assert np.sum(10 ** np.asarray(height) - 1) == pytest.approx(N_LINKS)
-    assert widget.histograms[SIZE_Z].bars.opts["height"] == []
+    # the bins at or above the threshold (10 Âµm/frame) are drawn red
+    bad = step.suspicious_bins()
+    assert len(bad) > 0
+    assert np.all(bad >= 10.0)
+    assert np.all(np.asarray(step.bars.opts["x"]) < 10.0)
+    assert len(widget.histograms[SIZE_Z].bin_heights()) == 0
 
 
-def test_size_ratio_histogram_uses_absolute_values(make_napari_viewer, qtbot):
+def test_size_ratio_histogram_marks_both_sides(make_napari_viewer, qtbot):
     # nuclei halve at frame 5: log2 ratio -1 on those links
     tracks = _tracks_with_jumps()
     _add_num_pixels(tracks, lambda t: 100.0 if t < 5 else 50.0)
@@ -370,10 +438,29 @@ def test_size_ratio_histogram_uses_absolute_values(make_napari_viewer, qtbot):
     _pixel_units(widget)
     _run(widget.session, qtbot)
     histogram = widget.histograms[SIZE_RATIO]
-    assert np.all(histogram.values >= 0)
-    assert histogram.values.max() == pytest.approx(1.0)
+    # signed values; |value| at least the threshold is listed, on both sides
+    assert histogram.values.min() == pytest.approx(-1.0)
+    assert histogram.values.max() == pytest.approx(0.0)
     assert _label(widget, SIZE_RATIO) == (
-        f"{SCORE_INFO[SIZE_RATIO].label}: 2 of {N_LINKS} links at or above 0.5"
+        f"{SCORE_INFO[SIZE_RATIO].label}: 2 of {N_LINKS} links with |value| at or "
+        "above 0.5"
+    )
+    assert histogram.line.value() == pytest.approx(0.5)
+    assert histogram.mirror.value() == pytest.approx(-0.5)
+    # the suspicious bins are on both sides, |centre| at least 0.5
+    bad = histogram.suspicious_bins()
+    assert np.all(np.abs(bad) >= 0.5)
+    assert bad.min() < -1.9 and bad.max() > 1.9
+    good = np.asarray(histogram.bars.opts["x"])
+    assert np.all(np.abs(good) < 0.5)
+    # dragging the mirrored line sets |value|
+    histogram.mirror.setValue(-0.8)
+    histogram.mirror.sigPositionChangeFinished.emit(histogram.mirror)
+    assert widget.session.thresholds[SIZE_RATIO] == pytest.approx(0.8)
+    assert histogram.line.value() == pytest.approx(0.8)
+    assert np.all(np.abs(histogram.suspicious_bins()) >= 0.8)
+    assert _label(widget, SIZE_RATIO).startswith(
+        f"{SCORE_INFO[SIZE_RATIO].label}: 2 of"
     )
 
 
@@ -440,12 +527,12 @@ def test_step_switch_gives_nan_columns(after_run, qtbot):
 
     assert np.isnan(session.scores.values[STEP]).all()
     assert np.isnan(session.scores.values[STEP_Z]).all()
-    # nothing left to combine (no sizes)
-    assert np.isnan(session.scores.values[SCORE]).all()
+    # no sizes: the relative step z-score is all that is left to combine
+    np.testing.assert_array_equal(
+        session.scores.values[SCORE], session.scores.values[REL_STEP_Z]
+    )
     assert math.isnan(tracks.get_edge_attr(STEP_LINK, STEP_Z))
-    assert math.isnan(tracks.get_edge_attr(STEP_LINK, SCORE))
     assert _label(widget, STEP_Z).endswith("0 of 0 links at or above 3")
-    assert _label(widget, SCORE).endswith("0 of 0 links at or above 3")
 
     scores = session.scores
     widget.step_box.setChecked(True)
@@ -469,10 +556,13 @@ def test_size_switch_gives_nan_columns(make_napari_viewer, qtbot):
     assert np.isnan(session.scores.values[SIZE_RATIO]).all()
     assert np.isnan(session.scores.values[SIZE_Z]).all()
     assert math.isnan(tracks.get_edge_attr((5, 6), SIZE_RATIO))
-    assert _label(widget, SIZE_RATIO).endswith("0 of 0 links at or above 0.5")
-    # qc_score is the step z alone
+    assert _label(widget, SIZE_RATIO).endswith(
+        "0 of 0 links with |value| at or above 0.5"
+    )
+    # qc_score combines the step and relative step z-scores alone
     np.testing.assert_array_equal(
-        session.scores.values[SCORE], session.scores.values[STEP_Z]
+        session.scores.values[SCORE],
+        np.fmax(session.scores.values[STEP_Z], session.scores.values[REL_STEP_Z]),
     )
 
 
@@ -492,6 +582,10 @@ def test_combine_checkboxes(after_run, qtbot):
     checks = widget.combine_checks
 
     scores = session.scores
+    # all three combined by default
+    assert session.settings.combine == COMBINABLE
+    assert all(check.isChecked() for check in checks.values())
+    checks[REL_STEP_Z].setChecked(False)
     checks[SIZE_Z].setChecked(False)
     assert session.settings.combine == (STEP_Z,)
     _wait_rescored(qtbot, session, scores)
@@ -508,9 +602,19 @@ def test_combine_checkboxes(after_run, qtbot):
     assert _label(widget, SCORE).endswith("0 of 0 links at or above 3")
 
     # checked again: in the order of COMBINABLE
+    checks[REL_STEP_Z].setChecked(True)
     checks[SIZE_Z].setChecked(True)
     checks[STEP_Z].setChecked(True)
     assert session.settings.combine == COMBINABLE
+
+    scores = session.scores
+    checks[STEP_Z].setChecked(False)
+    checks[SIZE_Z].setChecked(False)
+    assert session.settings.combine == (REL_STEP_Z,)
+    _wait_rescored(qtbot, session, scores)
+    np.testing.assert_array_equal(
+        session.scores.values[SCORE], session.scores.values[REL_STEP_Z]
+    )
 
 
 # ------------------------------------------------------------------ voxel size
@@ -738,8 +842,12 @@ _RANGES = {
     "size_floor": (0.001, 10.0),
     "neighbour_dist": (0.01, 100.0),
     "swap_floor": (0.001, 10.0),
+    "rel_step_floor": (0.001, 10.0),
+    "drift_radius": (0.1, 50.0),
+    "drift_links": (1, 50),
     "diameter_window": (0, 50),
     "diameter": (0.01, 10000.0),
+    "segment_size_window": (0, 50),
 }
 
 
@@ -753,6 +861,134 @@ def test_control_ranges(widget_with_tracks):
     # min_reference: 1 to twice the window
     assert widget.min_reference.minimum() == 1
     assert widget.min_reference.maximum() == 2 * widget.window.value()
+    # drift_min_links: 1 to drift_links
+    assert widget.drift_min_links.minimum() == 1
+    assert widget.drift_min_links.maximum() == widget.drift_links.value()
+
+
+@pytest.mark.parametrize(
+    ("control", "value", "field"),
+    [
+        ("suspicious_sep", 0.5, "suspicious_sep_min"),
+        ("suspicious_size", 1.2, "suspicious_size_sum"),
+        ("suspicious_ambiguity", 4.0, "suspicious_ambiguity"),
+        ("missed_radius", 2.0, "missed_radius"),
+        ("edge_frames", 4, "edge_frames"),
+        ("min_border", 2.5, "min_border"),
+        ("lifecycle_radius", 2.0, "lifecycle_radius"),
+        ("gap_frames", 5, "gap_frames"),
+    ],
+)
+def test_review_controls_change_review_settings(
+    widget_with_tracks, control, value, field
+):
+    """The settings of the lists built from several scores: they change
+    ReviewSettings (the list only, no new scoring), and follow the session."""
+    widget, _ = widget_with_tracks
+    session = widget.session
+    emitted = []
+    session.review_settings_changed.connect(lambda: emitted.append(1))
+    getattr(widget, control).setValue(value)
+    assert getattr(session.review_settings, field) == pytest.approx(value)
+    assert emitted == [1]
+    assert not session.running
+    # set on the session: the control follows
+    session.update_review_settings(**{field: 2 * value})
+    assert getattr(widget, control).value() == pytest.approx(2 * value)
+
+
+def test_border_axes_check_box(widget_with_tracks):
+    widget, _ = widget_with_tracks
+    assert not widget.border_yx_only.isChecked()
+    widget.border_yx_only.setChecked(True)
+    assert widget.session.review_settings.border_yx_only is True
+    widget.session.update_review_settings(border_yx_only=False)
+    assert not widget.border_yx_only.isChecked()
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [(CASCADE, 3.0), (MISSED_DIVISION, -0.8), (LIFECYCLE, 12.0), (SUSPICIOUS, 3.0)],
+)
+def test_list_threshold_boxes(widget_with_tracks, qtbot, key, value):
+    """Lists without a histogram have a threshold box, in step with the session
+    and the Proofreading tab."""
+    widget, _ = widget_with_tracks
+    session = widget.session
+    box = widget.threshold_spins[key]
+    assert box.value() == pytest.approx(SCORE_INFO[key].threshold)
+    box.setValue(value)
+    assert session.thresholds[key] == pytest.approx(value)
+    session.set_threshold(key, SCORE_INFO[key].threshold)
+    assert box.value() == pytest.approx(SCORE_INFO[key].threshold)
+    tab = ProofreadingWidget(widget.viewer)
+    qtbot.addWidget(tab)
+    tab.review_by.setCurrentIndex(tab.review_by.findData(key))
+    box.setValue(value)
+    assert tab.threshold.value() == pytest.approx(value)
+    assert tab.threshold_label.text() == SCORE_INFO[key].comparison
+
+
+@pytest.mark.parametrize(
+    ("key", "threshold", "bad", "good"),
+    [
+        (DIV_SEP_MIN, 0.75, [0.1, 0.7], [0.8, 4.9]),  # below
+        (STEP, 10.0, [10.5, 29.0], [0.5, 9.5]),  # above
+        (TRACK_SIZE, 1.5, [-3.9, -1.6, 1.6, 3.9], [-1.4, 0.0, 1.4]),  # both
+    ],
+)
+def test_histogram_marks_the_suspicious_side(
+    widget_with_tracks, key, threshold, bad, good
+):
+    widget, _ = widget_with_tracks
+    histogram = widget.histograms[key]
+    assert histogram.direction == SCORE_INFO[key].direction
+    low, high = SCORE_INFO[key].hist_range
+    centres = np.linspace(low, high, 61)
+    histogram._bins = (centres, np.ones(61), centres[1] - centres[0])
+    widget.session.set_threshold(key, threshold)
+    histogram.update_threshold()  # (the default threshold: no change signal)
+    red = histogram.suspicious_bins()
+    blue = np.asarray(histogram.bars.opts["x"])
+    assert len(red) + len(blue) == 61
+    step = (high - low) / 60
+    for value in bad:
+        assert np.min(np.abs(red - value)) < step
+    for value in good:
+        assert np.min(np.abs(blue - value)) < step
+    assert (histogram.mirror is not None) == (SCORE_INFO[key].direction == "both")
+
+
+def test_histogram_tooltips_say_the_direction(widget_with_tracks):
+    widget, _ = widget_with_tracks
+    assert "below the threshold" in widget.histograms[DIV_SEP_MIN].toolTip()
+    assert "|value|" in widget.histograms[TRACK_SIZE].toolTip()
+    assert "at or above the threshold" in widget.histograms[STEP].toolTip()
+
+
+def test_compare_button_opens_the_dialog(widget_with_tracks, monkeypatch):
+    """The "Compare with originalâ€¦" button calls compare_dialog.open_compare_dialog
+    (imported when pressed) with the tab, the viewer and the session."""
+    from napari_track_edit.application_menus import compare_dialog
+
+    widget, _ = widget_with_tracks
+    calls = []
+    monkeypatch.setattr(
+        compare_dialog, "open_compare_dialog", lambda *args: calls.append(args)
+    )
+    widget.compare_button.click()
+    assert calls == [(widget, widget.viewer, widget.session)]
+
+
+def test_fewest_drift_links_at_most_the_links_used(widget_with_tracks):
+    """Requiring more links than are used would always fall back to the whole
+    frame: lowering the links used lowers the fewest too."""
+    widget, _ = widget_with_tracks
+    widget.drift_min_links.setValue(6)
+    widget.drift_links.setValue(4)
+    assert widget.drift_min_links.maximum() == 4
+    assert widget.session.settings.drift_min_links == 4
+    assert widget.session.settings.drift_links == 4
 
 
 @pytest.mark.parametrize("end", ["minimum", "maximum"])
@@ -769,6 +1005,7 @@ def test_scoring_at_the_ends_of_every_range(make_napari_viewer, qtbot, end):
         control = getattr(widget, name)
         control.setValue(getattr(control, end)())
     widget.min_reference.setValue(getattr(widget.min_reference, end)())
+    widget.drift_min_links.setValue(getattr(widget.drift_min_links, end)())
     for spin in widget.voxel_spins:
         spin.setValue(getattr(spin, end)())
 
@@ -780,6 +1017,10 @@ def test_scoring_at_the_ends_of_every_range(make_napari_viewer, qtbot, end):
     assert settings.size_floor == pytest.approx(_RANGES["size_floor"][pick])
     assert settings.neighbour == pytest.approx(_RANGES["neighbour_dist"][pick])
     assert settings.swap_floor == pytest.approx(_RANGES["swap_floor"][pick])
+    assert settings.rel_step_floor == pytest.approx(_RANGES["rel_step_floor"][pick])
+    assert settings.drift_radius == pytest.approx(_RANGES["drift_radius"][pick])
+    assert settings.drift_links == _RANGES["drift_links"][pick]
+    assert settings.drift_min_links == (1 if pick == 0 else settings.drift_links)
     assert session.diameter_window == _RANGES["diameter_window"][pick]
     assert session.voxel_size() == pytest.approx(
         (0.001, 0.001) if pick == 0 else (1000.0, 1000.0)
@@ -802,7 +1043,13 @@ def test_scoring_at_the_ends_of_every_range(make_napari_viewer, qtbot, end):
     else:
         assert np.isfinite(scores.values[STEP_Z]).all()
     for histogram in widget.histograms.values():
-        assert "links at or above" in histogram.label.text()
+        text = histogram.label.text()
+        counts = SCORE_INFO[histogram.key].counts  # links, divisions or segments
+        assert (
+            f" {counts} at or above " in text
+            or f" {counts} below " in text
+            or (f" {counts} with |value| at or above " in text)
+        )
 
     widget.step_floor.setValue(1.0)
     _wait_rescored(qtbot, session, scores)

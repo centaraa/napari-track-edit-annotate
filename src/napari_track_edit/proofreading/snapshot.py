@@ -18,14 +18,27 @@ already.
 
 from __future__ import annotations
 
+import itertools
 import weakref
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
 
 import numpy as np
 import tracksdata as td
 from funtracks.data_model import Tracks
+from scipy.sparse import coo_matrix
+from scipy.sparse.csgraph import connected_components
+from scipy.spatial import cKDTree
+
+#: Kinds of links (TracksSnapshot.link_kinds). A link is a continuation when its source
+#: has no other child and its target no other parent; a division link when its source
+#: has several children; a merge link when its target has several parents (and its
+#: source only this child). Merges only appear after a person joined two tracks.
+CONTINUATION = 0
+DIVISION = 1
+MERGE = 2
 
 #: Spatial scale of the geff axes of loaded tracks whose positions funtracks put in
 #: world units on import although the tracks have no scale (see the module docstring).
@@ -153,7 +166,14 @@ def node_diameters(
 class TracksSnapshot:
     """Nodes and edges of a tracking solution, as plain arrays.
 
-    Row ``i`` of every per-node array describes the same node.
+    Row ``i`` of every per-node array describes the same node, and row ``k`` of every
+    per-link array the link ``edges[k]``.
+
+    Nothing here assumes that a node has at most one parent, or that a track has one
+    node per frame: degrees are counted, every link has a kind (continuation,
+    division, merge), and per-track computations use segments (chains of
+    continuation links, see segment_ids) rather than the tracks' track ids, which a
+    merge can give to two nodes of the same frame.
 
     Attributes:
         node_ids: (N,) node ids.
@@ -184,27 +204,134 @@ class TracksSnapshot:
     sizes: np.ndarray | None = None
     default_diameter: float = 1.0
     diameter_window: int = 2
-    # derived lookups, filled in __post_init__
-    parent_row: np.ndarray = field(init=False, repr=False)
-    n_children: np.ndarray = field(init=False, repr=False)
+    # derived lookup, filled in __post_init__
     frame_diameters: dict[int, float] = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
-        n = len(self.node_ids)
-        parent_row = np.full(n, -1, dtype=np.int64)
-        n_children = np.zeros(n, dtype=np.int64)
-        if len(self.edges) > 0:
-            # map edge node ids to rows without a Python loop
-            order = np.argsort(self.node_ids, kind="stable")
-            sorted_ids = self.node_ids[order]
-            source_rows = order[np.searchsorted(sorted_ids, self.edges[:, 0])]
-            target_rows = order[np.searchsorted(sorted_ids, self.edges[:, 1])]
-            parent_row[target_rows] = source_rows
-            n_children = np.bincount(source_rows, minlength=n).astype(np.int64)
-        # frozen dataclass: set the derived fields through object.__setattr__
-        object.__setattr__(self, "parent_row", parent_row)
-        object.__setattr__(self, "n_children", n_children)
+        # frozen dataclass: set the derived field through object.__setattr__. The
+        # other derived arrays (degrees, link kinds, segments) are cached properties,
+        # computed on first use: in the scoring thread, not on the main thread where
+        # the snapshot is taken.
         object.__setattr__(self, "frame_diameters", self._frame_diameters())
+
+    # ---------------------------------------------------------------- links
+
+    @cached_property
+    def _id_order(self) -> tuple[np.ndarray, np.ndarray]:
+        """The rows sorted by node id, and the sorted ids (computed once)."""
+        order = np.argsort(self.node_ids, kind="stable")
+        return order, self.node_ids[order]
+
+    def rows_of(self, node_ids) -> np.ndarray:
+        """Row of each of these node ids (-1 for ids not in the snapshot)."""
+        node_ids = np.asarray(node_ids, dtype=np.int64).ravel()
+        result = np.full(len(node_ids), -1, dtype=np.int64)
+        if len(self.node_ids) == 0 or len(node_ids) == 0:
+            return result
+        order, sorted_ids = self._id_order
+        pos = np.clip(np.searchsorted(sorted_ids, node_ids), 0, len(order) - 1)
+        found = sorted_ids[pos] == node_ids
+        result[found] = order[pos[found]]
+        return result
+
+    @cached_property
+    def _edge_rows(self) -> tuple[np.ndarray, np.ndarray]:
+        if len(self.edges) == 0:
+            empty = np.zeros(0, dtype=np.int64)
+            return empty, empty
+        # map edge node ids to rows without a Python loop
+        order, sorted_ids = self._id_order
+        return (
+            order[np.searchsorted(sorted_ids, self.edges[:, 0])],
+            order[np.searchsorted(sorted_ids, self.edges[:, 1])],
+        )
+
+    @property
+    def source_rows(self) -> np.ndarray:
+        """(E,) row of each link's source node."""
+        return self._edge_rows[0]
+
+    @property
+    def target_rows(self) -> np.ndarray:
+        """(E,) row of each link's target node."""
+        return self._edge_rows[1]
+
+    @cached_property
+    def n_children(self) -> np.ndarray:
+        """(N,) number of links leaving each node (out-degree)."""
+        return np.bincount(self.source_rows, minlength=len(self.node_ids)).astype(
+            np.int64
+        )
+
+    @cached_property
+    def n_parents(self) -> np.ndarray:
+        """(N,) number of links arriving at each node (in-degree): 2 or more at a
+        merge."""
+        return np.bincount(self.target_rows, minlength=len(self.node_ids)).astype(
+            np.int64
+        )
+
+    @cached_property
+    def parent_row(self) -> np.ndarray:
+        """(N,) row of each node's parent if it has exactly one, else -1 (no parent,
+        or several at a merge: use n_parents to tell them apart).
+
+        Independent of the order of the edges, unlike "the last link wins".
+        """
+        parent_row = np.full(len(self.node_ids), -1, dtype=np.int64)
+        single = self.n_parents[self.target_rows] == 1
+        parent_row[self.target_rows[single]] = self.source_rows[single]
+        return parent_row
+
+    @cached_property
+    def link_kinds(self) -> np.ndarray:
+        """(E,) kind of each link: CONTINUATION, DIVISION or MERGE (int8).
+
+        A link that is both (from a dividing node into a merge) is a DIVISION; test
+        ``n_parents[target_rows] >= 2`` to find every link into a merge.
+        """
+        kinds = np.full(len(self.edges), CONTINUATION, dtype=np.int8)
+        kinds[self.n_parents[self.target_rows] >= 2] = MERGE
+        kinds[self.n_children[self.source_rows] >= 2] = DIVISION
+        return kinds
+
+    @cached_property
+    def segment_ids(self) -> np.ndarray:
+        """(N,) segment of each node, named by the node id of its first node.
+
+        A segment is a chain of nodes joined by continuation links: it starts at a
+        root, a daughter of a division or a merge node, and ends at a leaf, a
+        dividing node or a node linked into a merge. Without merges, segments are
+        the tracks' tracklets; with merges, the two branches before a merge are two
+        segments even where funtracks gives them one track id. Within a segment,
+        every frame has at most one node, so (segment, frame) -> node is unique.
+
+        The first node is the earliest one (the smallest id among equal frames), so
+        the ids do not depend on the order of the rows or the edges.
+        """
+        n = len(self.node_ids)
+        if n == 0:
+            return np.zeros(0, dtype=np.int64)
+        continuation = self.link_kinds == CONTINUATION
+        sources = self.source_rows[continuation]
+        targets = self.target_rows[continuation]
+        graph = coo_matrix(
+            (np.ones(len(sources), dtype=np.int8), (sources, targets)), shape=(n, n)
+        ).tocsr()
+        _, labels = connected_components(graph, directed=False)
+        order = np.lexsort((self.node_ids, self.times, labels))
+        # labels are 0..K-1: the first row of each label in that order is its start
+        starts = np.flatnonzero(np.r_[True, np.diff(labels[order]) != 0])
+        return self.node_ids[order[starts]][labels]
+
+    @property
+    def link_segments(self) -> np.ndarray:
+        """(E,) segment each link belongs to, for per-segment computations: the
+        segment of its target, except for a link into a merge, which ends the
+        segment of its source (the merge node starts a segment of its own)."""
+        segments = self.segment_ids
+        merge = self.n_parents[self.target_rows] >= 2
+        return np.where(merge, segments[self.source_rows], segments[self.target_rows])
 
     def _frame_diameters(self) -> dict[int, float]:
         """Median diameter of the nodes within diameter_window frames of each frame.
@@ -246,8 +373,56 @@ class TracksSnapshot:
         result[known] = values[pos[known]]
         return result
 
+    @cached_property
+    def _space_time_tree(self) -> tuple[cKDTree, float]:
+        """A kd-tree of all nodes over their positions and time, the time scaled so
+        far apart (``scale`` per frame) that a query of a few diameters stays within
+        its frame (built once per snapshot; see rows_near)."""
+        extent = np.ptp(self.positions, axis=0) if len(self.positions) else 0.0
+        scale = 4.0 * (float(np.linalg.norm(extent)) + 1.0)
+        points = np.c_[self.positions, self.times.astype(np.float64) * scale]
+        return cKDTree(points), scale
+
+    def rows_near(self, points, frames, radii) -> tuple[np.ndarray, np.ndarray]:
+        """Every node in frame ``frames[i]`` within ``radii[i]`` of ``points[i]``
+        (distance <= radius, in the units of the positions).
+
+        One kd-tree query for all points, so it stays fast with many points and
+        frames.
+
+        Returns:
+            (query index, row) of each hit, by query index.
+        """
+        frames = np.asarray(frames, dtype=np.int64).ravel()
+        empty = np.zeros(0, dtype=np.int64)
+        if len(frames) == 0 or len(self.node_ids) == 0:
+            return empty, empty
+        points = np.asarray(points, dtype=np.float64).reshape(len(frames), -1)
+        radii = np.broadcast_to(np.asarray(radii, dtype=np.float64), frames.shape)
+        tree, scale = self._space_time_tree
+        hits = tree.query_ball_point(
+            np.c_[points, frames * scale], r=radii, return_sorted=False
+        )
+        counts = np.fromiter(map(len, hits), dtype=np.int64, count=len(hits))
+        total = int(counts.sum())
+        if total == 0:
+            return empty, empty
+        query = np.repeat(np.arange(len(frames)), counts)
+        rows = np.fromiter(
+            itertools.chain.from_iterable(hits), dtype=np.int64, count=total
+        )
+        # exactly: the frame (a huge radius can reach other frames) and the radius
+        # (the tree's is inclusive up to rounding)
+        distance = np.linalg.norm(self.positions[rows] - points[query], axis=1)
+        keep = (self.times[rows] == frames[query]) & (distance <= radii[query])
+        return query[keep], rows[keep]
+
     def frames(self) -> dict[int, np.ndarray]:
-        """Rows of each time frame, keyed by time."""
+        """Rows of each time frame, keyed by time (computed once; do not change)."""
+        return self._frames
+
+    @cached_property
+    def _frames(self) -> dict[int, np.ndarray]:
         order = np.argsort(self.times, kind="stable")
         sorted_times = self.times[order]
         splits = np.flatnonzero(np.diff(sorted_times)) + 1

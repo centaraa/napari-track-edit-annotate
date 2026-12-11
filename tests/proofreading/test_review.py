@@ -12,7 +12,9 @@ from napari_track_edit.proofreading import (
     TracksSnapshot,
     review_items,
 )
+from napari_track_edit.proofreading.review import BOTH
 from napari_track_edit.proofreading.scores import (
+    AMBIGUITY,
     SCORE,
     SIZE_RATIO,
     STEP,
@@ -269,9 +271,9 @@ def test_size_ratio_listed_by_absolute_value():
     scores = _scores({(2, 3): -1.0, (12, 13): 0.8, (4, 5): 0.3}, feature=SIZE_RATIO)
     items = review_items(_snapshot(), scores, SIZE_RATIO, threshold=0.5)
     assert items == [
-        # the item's score is the absolute value too
-        ReviewItem(SIZE_RATIO, 1.0, ((2, 3),), 1, (1, 2)),
-        ReviewItem(SIZE_RATIO, 0.8, ((12, 13),), 2, (1, 2)),
+        # the item's score is the absolute value too (direction "both")
+        ReviewItem(SIZE_RATIO, 1.0, ((2, 3),), 1, (1, 2), direction=BOTH),
+        ReviewItem(SIZE_RATIO, 0.8, ((12, 13),), 2, (1, 2), direction=BOTH),
     ]
     # at 1.0 only the link that halved (|-1| >= 1)
     assert len(review_items(_snapshot(), scores, SIZE_RATIO, threshold=1.0)) == 1
@@ -315,3 +317,64 @@ def test_max_gap_boundaries(max_gap):
     groups = sorted(len(item.links) for item in items)
     expected = {0: [1, 1, 1], 1: [1, 2], 2: [3]}[max_gap]
     assert groups == expected
+
+
+# ------------------------------------------------------------------ merges
+
+
+def _merge_snapshot(merged_track: int = 3) -> TracksSnapshot:
+    """1 -> 2 (track 1) and 3 -> 4 (track 2) merge into 5 -> 6 (merged_track)."""
+    return TracksSnapshot.from_arrays(
+        node_ids=[1, 2, 3, 4, 5, 6],
+        times=[0, 1, 0, 1, 2, 3],
+        positions=np.zeros((6, 2)),
+        track_ids=[1, 1, 2, 2, merged_track, merged_track],
+        edges=[(1, 2), (2, 5), (3, 4), (4, 5), (5, 6)],
+    )
+
+
+def test_link_into_a_merge_belongs_to_its_source_track():
+    snapshot = _merge_snapshot()
+    edges = snapshot.edges
+    scores = LinkScores(edges=edges, values={SCORE: np.full(len(edges), 5.0)})
+    items = review_items(snapshot, scores, SCORE, 1.0)
+    assert sorted((item.track_id, item.links) for item in items) == [
+        (1, ((1, 2), (2, 5))),
+        (2, ((3, 4), (4, 5))),
+        (3, ((5, 6),)),
+    ]
+
+
+def test_branches_with_one_track_id_are_not_one_item():
+    """funtracks 2.2.1 gives both branches before a merge and the merged node one
+    track id: the branches' links of the same frames still make separate items (one
+    per segment)."""
+    snapshot = _merge_snapshot(merged_track=1)
+    snapshot = TracksSnapshot.from_arrays(
+        snapshot.node_ids,
+        snapshot.times,
+        snapshot.positions,
+        [1] * 6,
+        snapshot.edges,
+    )
+    edges = snapshot.edges
+    values = np.array([5.0, 0.0, 5.0, 0.0, 0.0])  # (1, 2) and (3, 4), frame 0
+    scores = LinkScores(edges=edges, values={SCORE: values})
+    items = review_items(snapshot, scores, SCORE, 1.0)
+    assert sorted(item.links for item in items) == [((1, 2),), ((3, 4),)]
+    assert {item.track_id for item in items} == {1}
+
+
+def test_ambiguity_list_keeps_division_links():
+    """qc_ambiguity is about every link: division links are listed (by daughter)."""
+    snapshot = TracksSnapshot.from_arrays(
+        node_ids=[1, 2, 3, 4],
+        times=[0, 1, 1, 2],
+        positions=np.zeros((4, 2)),
+        track_ids=[1, 2, 3, 3],
+        edges=[(1, 2), (1, 3), (3, 4)],
+    )
+    values = {f: np.array([3.0, 1.0, 0.5]) for f in FEATURES}
+    scores = LinkScores(edges=snapshot.edges, values=values)
+    items = review_items(snapshot, scores, AMBIGUITY, 2.0)
+    assert [(item.track_id, item.links) for item in items] == [(2, ((1, 2),))]

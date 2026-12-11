@@ -40,13 +40,17 @@ from napari_track_edit.proofreading.storage import (
     NEW,
     NEW_NODE,
     NO_PARENT,
+    NODE_FEATURES,
     NOTE,
     PARENT0,
     QC_FEATURES,
     REVIEWED,
+    SEVERAL_PARENTS,
+    UNRECORDED,
     _edge_arrays,
     _pair_index,
     ensure_features,
+    existing_links,
     existing_nodes,
     fix_defaults,
     is_structural,
@@ -132,20 +136,39 @@ def _add_node(tracks: Tracks, node: int = 100, t: int = 2) -> None:
 def test_node_key():
     assert node_key(STEP_Z) == "qc_in_step_z"
     assert node_key(SCORE) == "qc_in_score"
-    assert [node_key(f) for f in FEATURES] == [
+    assert [node_key(f) for f in NODE_FEATURES] == [
         "qc_in_step",
         "qc_in_step_z",
         "qc_in_size_ratio",
         "qc_in_size_z",
         "qc_in_swap",
+        "qc_in_rel_step",
+        "qc_in_rel_step_z",
+        "qc_in_ambiguity",
+        "qc_in_track_size",
+        "qc_in_div_size_sum",
+        "qc_in_div_sep_min",
         "qc_in_score",
     ]
+    assert set(NODE_FEATURES) <= set(FEATURES)
+    # classifier-only features are edge attributes only (main-thread write cost)
+    assert set(FEATURES) - set(NODE_FEATURES) == {
+        "qc_size_vs_segment",
+        "qc_div_children",
+        "qc_div_size_asym",
+        "qc_div_sep_max",
+        "qc_div_cycle",
+        "qc_skip",
+    }
 
 
 def test_qc_features():
     for feature in FEATURES:
         assert QC_FEATURES[feature][:2] == ("edge", "float")
-        assert QC_FEATURES[node_key(feature)][:2] == ("node", "float")
+        if feature in NODE_FEATURES:
+            assert QC_FEATURES[node_key(feature)][:2] == ("node", "float")
+        else:
+            assert node_key(feature) not in QC_FEATURES
     assert QC_FEATURES[PARENT0] == ("node", "int", NEW_NODE, False)
     assert QC_FEATURES[REVIEWED] == ("node", "bool", False, True)
     assert QC_FEATURES[INTERESTING] == ("node", "bool", False, True)
@@ -159,6 +182,7 @@ def test_ensure_features(tracks):
     # qc_parent0 only comes with a baseline
     assert added == [key for key in QC_FEATURES if key != PARENT0]
     assert PARENT0 not in tracks.features
+    assert "qc_parents0" not in QC_FEATURES
     for key, (feature_type, value_type, _default, manual) in QC_FEATURES.items():
         if key == PARENT0:
             continue
@@ -427,6 +451,9 @@ def test_write_link_scores(tracks):
     for i, feature in enumerate(FEATURES):
         expected = {edge: (k + 1) * 10**i for k, edge in enumerate(ALL_EDGES)}
         assert _edge_values(tracks, feature) == pytest.approx(expected)
+        if feature not in NODE_FEATURES:
+            assert node_key(feature) not in written
+            continue
         node_expected = {t: v for (_, t), v in expected.items()}
         assert _values(tracks, node_key(feature), node_expected) == pytest.approx(
             node_expected
@@ -434,7 +461,7 @@ def test_write_link_scores(tracks):
         assert written[node_key(feature)] == pytest.approx(node_expected)
     # roots have no incoming link: NaN
     assert math.isnan(tracks.get_node_attr(1, node_key(STEP)))
-    assert set(written) == {node_key(f) for f in FEATURES}
+    assert set(written) == {node_key(f) for f in NODE_FEATURES}
     assert _n_undo(tracks) == 0
 
 
@@ -723,6 +750,8 @@ def test_geff_round_trip(tracks, tmp_path):
         assert _edge_values(loaded, feature, edges) == pytest.approx(
             _edge_values(tracks, feature, edges)
         )
+        if feature not in NODE_FEATURES:
+            continue
         key = node_key(feature)
         assert _values(loaded, key) == pytest.approx(_values(tracks, key), nan_ok=True)
     assert _values(loaded, PARENT0) == {
@@ -928,3 +957,115 @@ def test_node_values_default_without_feature(tracks):
     assert node_values(tracks, [1, 2], NOTE) == ["", ""]
     assert node_values(tracks, [1], PARENT0) == [NEW_NODE]
     assert math.isnan(node_values(tracks, [1], node_key(STEP))[0])
+
+
+# ------------------------------------------------------------------ merges
+
+
+def _merge_tracks() -> Tracks:
+    """1 -> 2 and 3 -> 4 merge into 5 -> 6; 7 -> 8 on its own. Built directly with
+    tracksdata: funtracks refuses a second parent, but a loaded graph can have one."""
+    times = {1: 0, 2: 1, 3: 0, 4: 1, 5: 2, 6: 3, 7: 0, 8: 1}
+    graph = create_empty_graph(node_attributes=["pos"], ndim=3)
+    graph.bulk_add_nodes(
+        nodes=[
+            {"t": t, "pos": [float(n), float(n)], "solution": True}
+            for n, t in times.items()
+        ],
+        indices=list(times),
+    )
+    graph.bulk_add_edges(
+        [
+            {"source_id": s, "target_id": t, "solution": True}
+            for s, t in [(1, 2), (2, 5), (3, 4), (4, 5), (5, 6), (7, 8)]
+        ]
+    )
+    graph._update_metadata(shape=(4, 20, 20))
+    return Tracks(graph=graph, ndim=3, time_attr="t")
+
+
+def test_parents_of_a_merge_node_are_several_not_one_picked():
+    tracks = _merge_tracks()
+    assert parents_of(tracks) == {
+        1: NO_PARENT,
+        2: 1,
+        3: NO_PARENT,
+        4: 3,
+        5: SEVERAL_PARENTS,
+        6: 5,
+        7: NO_PARENT,
+        8: 7,
+    }
+    assert parents_of(tracks, [5, 6]) == {5: SEVERAL_PARENTS, 6: 5}
+
+
+@pytest.mark.parametrize("from_snapshot", [True, False])
+def test_baseline_of_a_merge_node_and_its_status(from_snapshot):
+    """The merge node's qc_parent0 is SEVERAL_PARENTS, from the snapshot or the
+    graph. Which parents it had is not recorded: while it has several, its status
+    is "unrecorded"; one of them removed is a change."""
+    tracks = _merge_tracks()
+    snapshot = TracksSnapshot.from_tracks(tracks) if from_snapshot else None
+    assert set_baseline(tracks, snapshot)
+    assert _values(tracks, PARENT0, [5, 6, 2]) == {5: SEVERAL_PARENTS, 6: 5, 2: 1}
+    assert "qc_parents0" not in tracks.features
+    status = link_status(tracks)
+    assert status[5] == UNRECORDED
+    assert set(status.values()) == {KEPT, UNRECORDED}
+    tracks.graph_solution.remove_edge(2, 5)
+    status = link_status(tracks)
+    assert status[5] == CHANGED
+    assert status[6] == KEPT
+    # another node of frame 1 instead: several parents again, which ones is unknown
+    tracks.graph_solution.add_edge(8, 5, {"solution": True})
+    assert link_status(tracks, [5]) == {5: UNRECORDED}
+
+
+def test_a_second_parent_is_a_change():
+    tracks = _merge_tracks()
+    tracks.graph_solution.remove_edge(4, 5)
+    set_baseline(tracks)
+    assert _values(tracks, PARENT0, [5]) == {5: 2}
+    tracks.graph_solution.add_edge(4, 5, {"solution": True})
+    assert link_status(tracks, [5]) == {5: CHANGED}
+
+
+def test_qc_in_not_written_for_a_merge_node():
+    """A merge node has no single original link: its qc_in_* stay NaN, while both
+    links into it keep their scores as edge attributes."""
+    tracks = _merge_tracks()
+    snapshot = TracksSnapshot.from_tracks(tracks)
+    set_baseline(tracks, snapshot)
+    scores = compute_link_scores(snapshot)
+    nodes, _ = write_link_scores(tracks, scores)
+    assert 5 not in nodes.tolist()
+    assert set(nodes.tolist()) == {2, 4, 6, 8}
+    assert math.isnan(_values(tracks, node_key(STEP), [5])[5])
+    edges = _edge_values(tracks, STEP, [(2, 5), (4, 5)])
+    assert all(np.isfinite(v) for v in edges.values())
+
+
+def test_existing_links_by_set_membership():
+    tracks = _merge_tracks()
+    links = [(2, 5), (4, 5), (5, 6), (1, 5), (6, 5), (99, 100)]
+    assert existing_links(tracks, links).tolist() == [
+        True,
+        True,
+        True,
+        False,
+        False,
+        False,
+    ]
+    assert existing_links(tracks, []).shape == (0,)
+    tracks.graph_solution.remove_edge(2, 5)
+    assert existing_links(tracks, [(2, 5), (4, 5)]).tolist() == [False, True]
+
+
+def test_merge_baseline_survives_a_geff_round_trip(tmp_path):
+    tracks = _merge_tracks()
+    set_baseline(tracks, TracksSnapshot.from_tracks(tracks))
+    loaded = _write_and_read(tracks, tmp_path / "merge.geff")
+    assert _values(loaded, PARENT0, [5, 6]) == {5: SEVERAL_PARENTS, 6: 5}
+    assert link_status(loaded, [5]) == {5: UNRECORDED}
+    loaded.graph_solution.remove_edge(4, 5)
+    assert link_status(loaded, [5]) == {5: CHANGED}

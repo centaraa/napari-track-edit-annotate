@@ -1,18 +1,35 @@
 """Proofreading: score every link of a tracking solution, and record what a person
 finds when reviewing the high-scoring ones.
 
-- snapshot: a read-only copy of the tracks to score in a background thread, and the
-  units of their positions.
-- scores: one float per link and feature (step, size change, swap score, and their
-  robust z-scores against the track's neighbouring links).
-- review: the review list, high-scoring links grouped per track.
+- snapshot: a read-only copy of the tracks to score in a background thread, the
+  units of their positions, and the links' kinds (continuation, division, merge) and
+  segments (chains of continuation links).
+- scores: one float per link and feature (step, size change, swap score, relative
+  step, ambiguity, segment size, division features, skipped frames, and robust
+  z-scores against the segment's neighbouring links).
+- lifecycle: segments, track starts and ends in mid-movie, segment sizes.
+- divisions: division features, frame gaps and short division cascades.
+- review: the review lists, high-scoring links grouped per segment (or per
+  division, cascade, start/end node).
 - storage: the scores as edge attributes and on the links' target nodes, the original
-  parent of every node (qc_parent0) as ground truth, and the review annotations.
+  parent of every node (qc_parent0), and the review annotations (qc_reviewed for
+  links; qc_start_reviewed, qc_end_reviewed, qc_node_reviewed for node-level items).
+- compare: the original tracking against the corrected one, link by link and node
+  by node (the ground truth for training), with every feature.
+- compare_cli: the comparison from the command line
+  (``python -m napari_track_edit.proofreading.compare_cli``).
+
+Nothing assumes one parent per node: a person can merge two tracks, and a loaded
+graph can hold merges.
 
 Only the graph is read, so this works for tracks from any tracker (see #182, #228).
 """
 
-from napari_track_edit.proofreading.review import ReviewItem, review_items
+from napari_track_edit.proofreading.review import (
+    ReviewItem,
+    ReviewSettings,
+    review_items,
+)
 from napari_track_edit.proofreading.scores import (
     FEATURES,
     LinkScores,
@@ -26,6 +43,7 @@ __all__ = [
     "FEATURES",
     "LinkScores",
     "ReviewItem",
+    "ReviewSettings",
     "ScoreSettings",
     "ScoringStopped",
     "TracksSnapshot",
