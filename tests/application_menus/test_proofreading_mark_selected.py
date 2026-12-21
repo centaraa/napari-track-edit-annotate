@@ -226,7 +226,7 @@ def test_select_in_the_napari_canvas(make_app, qtbot, tiny):
         tracks = app.tracks
         click_point(app, 1)
         assert selected(app) == {1}
-        # 1 is a root that divides: a start, a one-node segment, a division
+        # 1 is a root that divides: a start, a node, a division
         assert enabled(app) == {START, NODE, DIVISION}
         assert state(app, END) == (
             "Disabled: none of the 1 selected node(s) is a track end (a node "
@@ -238,17 +238,15 @@ def test_select_in_the_napari_canvas(make_app, qtbot, tiny):
         )
         click_point(app, 4)
         assert selected(app) == {4}
-        # 4 is inside the segment 3 - 4 - 5: nothing applies
-        assert enabled(app) == set()
-        assert state(app, NODE) == (
-            "Disabled: none of the 1 selected node(s) is a one-node segment."
-        )
+        # 4 is inside the segment 3 - 4 - 5: only "Node reviewed" applies
+        assert enabled(app) == {NODE}
+        assert state(app, NODE) == "Applies to 1 of the 1 selected node(s)."
         assert state(app, DIVISION) == (
             "Disabled: none of the 1 selected node(s) is a dividing node or a daughter."
         )
         click_point(app, 5, shift=True)
         assert selected(app) == {4, 5}
-        assert enabled(app) == {END}
+        assert enabled(app) == {END, NODE}
         text = press(app, END)
         assert text == (
             "1 track end marked reviewed (qc_end_reviewed); 1 node skipped: it has "
@@ -287,10 +285,7 @@ def test_select_in_the_lineage_view(make_app, qtbot, tiny):
         )
         assert flags(tracks, START_REVIEWED, [2, 6]) == [False, True]
         assert press(app, END) == "2 track ends marked reviewed (qc_end_reviewed)."
-        # a daughter that does not divide is a one-node segment too
-        assert press(app, NODE) == (
-            "2 one-node segments marked reviewed (qc_node_reviewed)."
-        )
+        assert press(app, NODE) == "2 nodes marked reviewed (qc_node_reviewed)."
         assert flags(tracks, NODE_REVIEWED, [2, 6]) == [True, True]
         # the daughter stands for its mother's division
         assert press(app, DIVISION) == (
@@ -313,7 +308,7 @@ def test_select_in_the_lineage_view(make_app, qtbot, tiny):
         app.open_tab("Table")
         assert not app.table_checked(1, DIVISION_REVIEWED)
         # the others toggle off when all are marked
-        assert press(app, NODE) == "2 one-node segments unmarked (qc_node_reviewed)."
+        assert press(app, NODE) == "2 nodes unmarked (qc_node_reviewed)."
         assert press(app, START) == (
             "1 track start unmarked (qc_start_reviewed); 1 node skipped: it has a "
             "parent."
@@ -328,10 +323,10 @@ def test_select_in_the_table(make_app, qtbot, tiny):
         tracks = app.tracks
         click_table(app, 4)
         assert selected(app) == {4}
-        assert enabled(app) == set()
+        assert enabled(app) == {NODE}
         click_table(app, 3, shift=True)
         assert selected(app) == {3, 4}
-        assert enabled(app) == {DIVISION}
+        assert enabled(app) == {NODE, DIVISION}
         assert state(app, DIVISION) == (
             "Applies to 1 division (1 of the 2 selected node(s))."
         )
@@ -367,7 +362,7 @@ def test_deleted_node_in_the_selection(make_app, qtbot, tiny):
         UserDeleteNodes(tracks, [6])
         qtbot.wait(20)
         assert selected(app) == {5}
-        assert enabled(app) == {END}
+        assert enabled(app) == {END, NODE}
         assert press(app, END) == "1 track end marked reviewed (qc_end_reviewed)."
         assert flags(tracks, END_REVIEWED, [5]) == [True]
         # nothing applicable: the status line says why
@@ -423,9 +418,13 @@ def test_division_items_reviewed_by_the_marks(make_app, qtbot, tmp_path):
         # a mark is not an edit: no new scoring
         qtbot.wait(300)
         assert app.idle() and app.session.scores is scores
-        # its daughters' links are reviewed too: the flag alone also counts
-        tracks._set_nodes_attrs(list(first.targets), {REVIEWED: [False] * 2})
+        # a daughter's link unmarked on its own: the division opens again, its
+        # mother's flag stays; marking the division again closes it
+        tracks._set_nodes_attrs([daughter], {REVIEWED: [False]})
         pr.refresh_status()
+        assert pr.status_at(_row_of(pr, first)) == ""
+        assert flags(tracks, DIVISION_REVIEWED, [mother]) == [True]
+        assert press(app, DIVISION).startswith("1 division marked reviewed")
         assert pr.status_at(_row_of(pr, first)) == "reviewed"
         # "Next to fix" never comes back to it
         seen = set()
@@ -564,7 +563,7 @@ def test_large_selection_is_checked_on_pressing(make_app, qtbot, tiny, monkeypat
     with no_qt_exceptions(qtbot):
         app = make_app(tiny)
         click_tree(app, 4)
-        assert enabled(app) == set()  # one node: checked
+        assert enabled(app) == {NODE}  # one node: checked
         click_tree(app, 3, shift=True)
         assert enabled(app) == set(KINDS)
         assert state(app, START) == (

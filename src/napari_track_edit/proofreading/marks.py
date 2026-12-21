@@ -1,25 +1,27 @@
 """Review marks set on the nodes a person selects (any view: the napari layers, the
 Lineage View, the Table), the same flags as the review lists' "correct" buttons.
 
-Each kind of mark applies only to some of the selected nodes:
+Each kind of mark applies to some of the selected nodes:
 
 - START ("Start reviewed", qc_start_reviewed): nodes without a parent (track
   starts). The flag of the "Track starts and ends" start items.
 - END ("End reviewed", qc_end_reviewed): nodes without children (track ends). The
   flag of the "Track starts and ends" end items.
-- NODE ("Node reviewed", qc_node_reviewed): one-node segments, i.e. nodes without a
-  continuation link before or after them (TracksSnapshot.segment_ids: a link is a
-  continuation when its source has one child and its target one parent). The flag
-  of the "Segment size" items about one node. A node of a longer segment is
-  skipped: the items of longer segments are about links (qc_reviewed, "Incoming
-  link reviewed").
+- NODE ("Node reviewed", qc_node_reviewed): every selected node. It says the
+  node itself is right (its segmentation and size), whatever its links: the
+  flag of the "Segment size" items about one node, and for the comparison
+  (checked_node) a reliable negative for the resegmented / split / fragment
+  labels.
 - DIVISION ("Division reviewed"): a dividing node (two or more children) marks
   its own division; any other node whose parent divides (a daughter) marks its
   mother's division (mothers are counted once). The
   division as a whole, its number of daughters included, is confirmed: the mother
   gets qc_division_reviewed and every daughter qc_reviewed (the mother->daughter
   links), so that the division lists and the link lists count it as reviewed, and
-  the comparison (checked_division) as a reliable negative.
+  the comparison (checked_division) as a reliable negative. The mother's flag
+  counts only while every current daughter also has qc_reviewed: a daughter added
+  or relinked later opens the division again without clearing anything (see
+  review.DIVISION_LISTS and compare's checked_division).
 
 A mark toggles like the other selection buttons: when every node it applies to is
 marked already (for DIVISION: every mother has qc_division_reviewed and every
@@ -70,7 +72,7 @@ MARK_KEYS = {
 NOUNS = {
     START: ("track start", "track starts"),
     END: ("track end", "track ends"),
-    NODE: ("one-node segment", "one-node segments"),
+    NODE: ("node", "nodes"),
     DIVISION: ("division", "divisions"),
 }
 
@@ -78,10 +80,7 @@ NOUNS = {
 SKIP_REASONS = {
     START: ("it has a parent", "they have a parent"),
     END: ("it has children", "they have children"),
-    NODE: (
-        "it is part of a segment of two or more nodes",
-        "they are part of segments of two or more nodes",
-    ),
+    NODE: ("", ""),  # every node: none is skipped
     DIVISION: (
         "it is neither a dividing node nor a daughter",
         "they are neither dividing nodes nor daughters",
@@ -164,18 +163,11 @@ def plan_all(
     missing = len(unique) - len(alive)
     kinds = tuple(kinds)
     parents, children = _neighbours(tracks, alive)
-    # second hop, for one-node segments and for daughters: the parents' children
-    # and the children's parents
-    hop_parents = list(dict.fromkeys(p for n in alive for p in parents[n]))
-    hop_children: list[int] = []
-    if NODE in kinds:
-        hop_children = list(dict.fromkeys(c for n in alive for c in children[n]))
+    # second hop, for daughters: the parents' children
     children_of_parent: dict[int, list[int]] = {}
-    parents_of_child: dict[int, list[int]] = {}
-    if NODE in kinds or DIVISION in kinds:
+    if DIVISION in kinds:
+        hop_parents = list(dict.fromkeys(p for n in alive for p in parents[n]))
         _, children_of_parent = _neighbours(tracks, hop_parents)
-        if hop_children:
-            parents_of_child, _ = _neighbours(tracks, hop_children)
 
     def plan(kind: str, nodes: list[int], daughters: tuple[int, ...] = ()) -> MarkPlan:
         return MarkPlan(
@@ -196,18 +188,7 @@ def plan_all(
         applies[END] = [n for n in alive if not children[n]]
         plans[END] = plan(END, applies[END])
     if NODE in kinds:
-
-        def continued_before(n: int) -> bool:
-            ps = parents[n]
-            return len(ps) == 1 and len(children_of_parent.get(ps[0], ())) == 1
-
-        def continued_after(n: int) -> bool:
-            cs = children[n]
-            return len(cs) == 1 and len(parents_of_child.get(cs[0], ())) == 1
-
-        applies[NODE] = [
-            n for n in alive if not continued_before(n) and not continued_after(n)
-        ]
+        applies[NODE] = list(alive)
         plans[NODE] = plan(NODE, applies[NODE])
     if DIVISION in kinds:
         mothers: dict[int, list[int]] = {}
@@ -299,3 +280,47 @@ def nothing_text(plan: MarkPlan) -> str:
     skipped = skipped_text(plan)
     noun = NOUNS[plan.kind][0]
     return f"No {noun} selected; {skipped}." if skipped else f"No {noun} selected."
+
+
+def confirmed_divisions(
+    tracks: Tracks, mothers: Iterable[int], current: np.ndarray | None = None
+) -> dict[int, bool]:
+    """Whether each division counts as confirmed now: its mother has
+    qc_division_reviewed, it still divides (two or more children), and every
+    current daughter has qc_reviewed. A daughter added or relinked after the
+    division was marked opens it again, without clearing any flag.
+
+    Args:
+        tracks: The tracks.
+        mothers: The dividing nodes (deleted ones are not confirmed).
+        current: current_links(tracks), if already read.
+    """
+    mothers = existing_nodes(tracks, mothers)
+    result = dict.fromkeys(mothers, False)
+    if not mothers:
+        return result
+    flagged = [
+        m
+        for m, v in zip(
+            mothers, node_values(tracks, mothers, DIVISION_REVIEWED), strict=True
+        )
+        if v
+    ]
+    if not flagged:
+        return result
+    links = current_links(tracks) if current is None else current
+    out = links[np.isin(links[:, 0], np.asarray(flagged, dtype=np.int64))]
+    daughters = sorted(set(out[:, 1].tolist()))
+    ok = dict(
+        zip(
+            daughters,
+            (bool(v) for v in node_values(tracks, daughters, REVIEWED)),
+            strict=True,
+        )
+    )
+    children: dict[int, list[int]] = {m: [] for m in flagged}
+    for source, target in out.tolist():
+        children[source].append(target)
+    for m in flagged:
+        result[m] = len(children[m]) >= 2 and all(ok[d] for d in children[m])
+    return result

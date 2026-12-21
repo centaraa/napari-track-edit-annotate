@@ -103,7 +103,8 @@ node-level item's node has its review (qc_start_reviewed, qc_end_reviewed,
 qc_node_reviewed) or the legacy flag, or (division lists: "Suspicious divisions",
 "Daughters too close", "Daughter sizes vs mother", "Short division cascades") every
 division of the item (review.ReviewItem.divisions) was confirmed as a whole
-(compare's checked_division, from qc_division_reviewed on the mother). Checked items
+(compare's checked_division: qc_division_reviewed on the mother, which still divides
+and whose daughters are all checked). Checked items
 are reliable negatives; unchecked unchanged items may just not have been looked at.
 
 Command line: ``python -m napari_track_edit.proofreading.tuning_cli`` (see there).

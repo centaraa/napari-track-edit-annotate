@@ -5,8 +5,8 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
-import pytest
 from funtracks.data_model import Tracks
+from funtracks.user_actions import UserDeleteEdge
 from funtracks.utils.tracksdata_utils import create_empty_graph
 
 from napari_track_edit.proofreading import ReviewItem, TracksSnapshot
@@ -139,6 +139,15 @@ def test_checked_division_column_and_summary():
     again = compare(_snapshot(), _snapshot(), node_reviewed=reviews, reviewed=[3, 4])
     columns = ["node_id", "checked", *NODE_REVIEW_COLUMNS]
     pd.testing.assert_frame_equal(again.nodes[columns], result.nodes[columns])
+    # a daughter whose link is not checked: the flag alone does not confirm it
+    partial = compare(_snapshot(), _snapshot(), node_reviewed=reviews, reviewed=[3])
+    assert not partial.nodes["checked_division"].any()
+    assert partial.summary()["checked_divisions"] == 0
+    # the division gone in the corrected version: not confirmed either
+    tracks._set_nodes_attrs([2], {DIVISION_REVIEWED: [True]})
+    UserDeleteEdge(tracks, (2, 4))
+    gone = compare(_snapshot(), tracks)
+    assert not gone.nodes["checked_division"].any()
     # a table written before the column: counted as none
     old = Comparison(
         links=result.links, nodes=result.nodes.drop(columns="checked_division")
@@ -149,41 +158,54 @@ def test_checked_division_column_and_summary():
 # ------------------------------------------------------------------ tuning
 
 
-@pytest.fixture
-def movie(tmp_path):
-    """The movie with no correction; division 2 confirmed as a whole
-    (qc_division_reviewed only: its daughters' links are not qc_reviewed)."""
-    original = _snapshot()
+def _movie(tmp_path, reviewed, confirmed):
+    """The movie with no correction, with these daughters' links reviewed and
+    these mothers flagged (qc_division_reviewed)."""
     result = compare(
-        original,
         _snapshot(),
-        reviewed=[],
-        node_reviewed={"checked_division": [2]},
+        _snapshot(),
+        reviewed=reviewed,
+        node_reviewed={"checked_division": confirmed},
     )
     folder = tmp_path / "library"
     add_to_library(result, folder, "movie")
     return Tuner(load_library(folder)).movies[0]
 
 
-def test_checked_division_is_a_reliable_negative(movie):
-    assert movie.checked_division.sum() == 1
-    confirmed = _item(SUSPICIOUS, (2, 3), (2, 4))
-    other = _item(SUSPICIOUS, (6, 7), (6, 8))
-    assert count_items(movie, [confirmed, other], SUSPICIOUS) == ItemCounts(
-        items=2, hits=0, checked_negatives=1, covered=0, positives=0
+def _cascade(divisions) -> ReviewItem:
+    """The cascade 2 -> (3, 4), 3 -> 5 -> 6 -> (7, 8), with these divisions."""
+    links = ((2, 3), (2, 4), (3, 5), (5, 6), (6, 7), (6, 8))
+    return _item(CASCADE, *links, context=divisions)
+
+
+def test_checked_division_is_a_reliable_negative(tmp_path):
+    """Both divisions confirmed (flag and daughters): the cascade, whose links 3 ->
+    5 -> 6 are not reviewed, is a checked negative; so is each division."""
+    movie = _movie(tmp_path, reviewed=[3, 4, 7, 8], confirmed=[2, 6])
+    assert movie.checked_division.sum() == 2
+    first = _item(SUSPICIOUS, (2, 3), (2, 4))
+    second = _item(SUSPICIOUS, (6, 7), (6, 8))
+    assert count_items(movie, [first, second], SUSPICIOUS) == ItemCounts(
+        items=2, hits=0, checked_negatives=2, covered=0, positives=0
     )
     for feature in (DIV_SEP_MIN, DIV_SIZE_SUM):
-        assert count_items(movie, [confirmed], feature).checked_negatives == 1
+        assert count_items(movie, [first], feature).checked_negatives == 1
+    cascade = _cascade((2, 6))
+    assert count_items(movie, [cascade], CASCADE).checked_negatives == 1
     # given only the kind, the item's own list tells its divisions
-    assert count_items(movie, [confirmed], DIVISION_KIND).checked_negatives == 1
-    # a cascade: all its divisions must be confirmed
-    cascade = _item(CASCADE, (2, 3), (2, 4), (3, 5), (5, 6), (6, 7), (6, 8))
-    cascade = ReviewItem(**{**cascade.__dict__, "context_nodes": (2, 6)})
-    assert count_items(movie, [cascade], CASCADE).checked_negatives == 0
-    only_first = ReviewItem(**{**cascade.__dict__, "context_nodes": (2,)})
-    assert count_items(movie, [only_first], CASCADE).checked_negatives == 1
+    assert count_items(movie, [cascade], DIVISION_KIND).checked_negatives == 1
 
 
-def test_checked_division_does_not_check_link_lists(movie):
+def test_division_needs_all_its_daughters_reviewed(tmp_path):
+    """Division 6 is flagged but its daughter 8 is not reviewed: not confirmed, so
+    the cascade holding it is not checked; division 2 alone still is."""
+    movie = _movie(tmp_path, reviewed=[3, 4, 7], confirmed=[2, 6])
+    assert movie.checked_division.sum() == 1
+    assert count_items(movie, [_cascade((2, 6))], CASCADE).checked_negatives == 0
+    assert count_items(movie, [_cascade((2,))], CASCADE).checked_negatives == 1
+
+
+def test_checked_division_does_not_check_link_lists(tmp_path):
     """A link list's item is checked by qc_reviewed on its targets only."""
-    assert count_items(movie, [_item(STEP, (2, 3))], LINK_KIND).checked_negatives == 0
+    movie = _movie(tmp_path, reviewed=[3, 4], confirmed=[2])
+    assert count_items(movie, [_item(STEP, (3, 5))], LINK_KIND).checked_negatives == 0

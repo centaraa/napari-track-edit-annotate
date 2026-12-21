@@ -29,7 +29,7 @@ Some lists group differently, or are not one score per link:
 Where "reviewed" is read: an item about links is reviewed when every link's target
 has qc_reviewed; a node-level item by its own flag (REVIEW_KEYS); an item of a
 division list (DIVISION_LISTS) also when every division of it (ReviewItem.divisions)
-has qc_division_reviewed on its mother.
+has qc_division_reviewed on its mother and all its current daughters qc_reviewed.
 
 Every link is in at most one item of a list. Every list is sorted worst first, ties
 by the first frame, then by the first node id (see sort_items), so that the order
@@ -132,8 +132,9 @@ REVIEW_KEYS = {
 
 #: The lists whose items are about divisions (ReviewItem.divisions): an item of
 #: them is reviewed when all its links' targets have qc_reviewed, OR all its
-#: divisions' mothers have qc_division_reviewed (a division confirmed as a whole,
-#: with "Division reviewed" or "Links correct"). "Possible missed divisions" is not
+#: divisions are confirmed as a whole: the mother has qc_division_reviewed
+#: ("Division reviewed" or "Links correct") and every current daughter still has
+#: qc_reviewed (marks.confirmed_divisions; a daughter added later reopens it). "Possible missed divisions" is not
 #: one of them: its item is a continuation link (reviewed by qc_reviewed on its
 #: target), there is no division to confirm.
 DIVISION_LISTS = frozenset({SUSPICIOUS, CASCADE, *DIVISION_FEATURES})
@@ -335,7 +336,7 @@ class ReviewItem:
         source for "Suspicious divisions", "Daughters too close" and "Daughter sizes
         vs mother" (one item per division), every division of a "Short division
         cascades" item; () for other items. The item also counts as reviewed when
-        all of them have qc_division_reviewed (see DIVISION_LISTS)."""
+        all of them are confirmed (see DIVISION_LISTS)."""
         if self.feature == CASCADE:
             return tuple(self.context_nodes)
         if self.feature in DIVISION_LISTS:

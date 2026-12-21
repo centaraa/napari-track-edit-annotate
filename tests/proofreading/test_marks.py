@@ -1,11 +1,11 @@
 """Tests for napari_track_edit.proofreading.marks: review marks on selected nodes
-(starts, ends, one-node segments, divisions)."""
+(starts, ends, nodes, divisions)."""
 
 from __future__ import annotations
 
 import pytest
 from funtracks.data_model import Tracks
-from funtracks.user_actions import UserDeleteEdge, UserDeleteNodes
+from funtracks.user_actions import UserAddEdge, UserDeleteEdge, UserDeleteNodes
 from funtracks.utils.tracksdata_utils import create_empty_graph
 
 from napari_track_edit.proofreading.marks import (
@@ -17,6 +17,7 @@ from napari_track_edit.proofreading.marks import (
     START,
     _neighbours,
     apply_marks,
+    confirmed_divisions,
     is_marked,
     mark_text,
     nothing_text,
@@ -123,8 +124,8 @@ def test_which_nodes_each_mark_applies_to(tracks):
     assert set(plans) == set(KINDS)
     assert set(plans[START].nodes) == {1, 10, 20}
     assert set(plans[END].nodes) == {5, 6, 10, 23, 24, 25}
-    # one-node segments: no continuation link before or after
-    assert set(plans[NODE].nodes) == {5, 10, 22, 23, 24, 25}
+    # any node: its segmentation and size
+    assert plans[NODE].nodes == tuple(ALL)
     assert set(plans[DIVISION].nodes) == {3, 21, 22}
     assert set(plans[DIVISION].daughters) == {4, 5, 22, 23, 24, 25}
     for kind in KINDS:
@@ -140,7 +141,7 @@ def _applicable(kind: str) -> int:
     return {
         START: 3,
         END: 6,
-        NODE: 6,
+        NODE: len(ALL),
         # every node but 1, 2, 6, 10, 20 is a dividing node or a daughter
         DIVISION: len(ALL) - 5,
     }[kind]
@@ -192,10 +193,11 @@ def test_mark_and_unmark_starts(tracks):
 def test_mark_texts_singular_and_without_skips(tracks):
     plan = plan_marks(tracks, [6], END)
     assert mark_text(plan, True) == "1 track end marked reviewed (qc_end_reviewed)."
-    plan = plan_marks(tracks, [10, 4], NODE)
-    assert mark_text(plan, True) == (
-        "1 one-node segment marked reviewed (qc_node_reviewed); 1 node skipped: it "
-        "is part of a segment of two or more nodes."
+    plan = plan_marks(tracks, [10, 4, 4], NODE)
+    assert plan.nodes == (10, 4) and plan.skipped == 0
+    assert mark_text(plan, True) == "2 nodes marked reviewed (qc_node_reviewed)."
+    assert mark_text(plan_marks(tracks, [3], NODE), False) == (
+        "1 node unmarked (qc_node_reviewed)."
     )
     plan = plan_marks(tracks, [1], END)
     assert not plan
@@ -271,5 +273,29 @@ def test_marks_follow_edits(tracks):
     UserDeleteEdge(tracks, (3, 5))
     assert not plan_marks(tracks, [3], DIVISION)
     assert plan_marks(tracks, [5], START).nodes == (5,)
-    # 3 is a continuation now: 3-4 is one segment with 4-6
-    assert plan_marks(tracks, [4], NODE).nodes == ()
+    # "Node reviewed" does not depend on the links
+    assert plan_marks(tracks, [4], NODE).nodes == (4,)
+
+
+def test_confirmed_divisions(tracks):
+    """A division counts as confirmed while its mother is flagged, it divides and
+    every current daughter has qc_reviewed."""
+    assert confirmed_divisions(tracks, [3, 21, 999]) == {3: False, 21: False}
+    apply_marks(tracks, plan_marks(tracks, [3, 23], DIVISION), True)
+    assert confirmed_divisions(tracks, [3, 21]) == {3: True, 21: True}
+    # a daughter unmarked on its own: the mother's flag stays, the division opens
+    tracks._set_nodes_attrs([5], {REVIEWED: [False]})
+    assert node_values(tracks, [3], DIVISION_REVIEWED) == [True]
+    assert confirmed_divisions(tracks, [3]) == {3: False}
+    tracks._set_nodes_attrs([5], {REVIEWED: [True]})
+    # a daughter relinked later (3 -> 10 instead of 3 -> 5), not reviewed: open
+    # again, nothing cleared
+    UserDeleteEdge(tracks, (3, 5))
+    UserAddEdge(tracks, (3, 10))
+    assert confirmed_divisions(tracks, [3], current_links(tracks)) == {3: False}
+    assert node_values(tracks, [3], DIVISION_REVIEWED) == [True]
+    tracks._set_nodes_attrs([10], {REVIEWED: [True]})
+    assert confirmed_divisions(tracks, [3]) == {3: True}
+    # no division any more (a daughter link cut): not confirmed
+    UserDeleteEdge(tracks, (3, 10))
+    assert confirmed_divisions(tracks, [3]) == {3: False}

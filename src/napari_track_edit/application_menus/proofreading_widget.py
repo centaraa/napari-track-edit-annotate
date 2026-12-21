@@ -30,19 +30,21 @@ the node is gone. "Node correct" marks the start (qc_start_reviewed), the end
 
 An item of a division list ("Suspicious divisions", "Daughters too close",
 "Daughter sizes vs mother", "Short division cascades") is also "reviewed" when all
-its divisions are confirmed as a whole (qc_division_reviewed on the mother); "Links
-correct" on such an item sets that too (see review.DIVISION_LISTS).
+its divisions are confirmed as a whole (qc_division_reviewed on the mother, and every
+current daughter still qc_reviewed); "Links correct" on such an item sets the
+mother's flag too (see review.DIVISION_LISTS).
 
 "Mark the selected nodes" sets the same flags on nodes selected in any view (the
 napari layers, the Lineage View, the Table), each only on the nodes it applies to
 (proofreading.marks): "Incoming link reviewed" (qc_reviewed), "Biologically
 interesting" (qc_interesting), "Start reviewed" (nodes without a parent), "End
-reviewed" (nodes without children), "Node reviewed" (one-node segments) and
-"Division reviewed" (a dividing node, or a daughter: its mother's division; the
-mother gets qc_division_reviewed and every daughter qc_reviewed). Each toggles: when
+reviewed" (nodes without children), "Node reviewed" (any node: its segmentation
+and size are right) and "Division reviewed" (a dividing node, or a daughter: its
+mother's division; the mother gets qc_division_reviewed and every daughter
+qc_reviewed; it counts while all current daughters stay reviewed). Each toggles: when
 all its nodes are marked already it unmarks them. The four node-level buttons are
 greyed out, with the reason in their tooltip, while they apply to none of the
-selected nodes (checked shortly after each change of the selection or the tracks,
+selected nodes ("Node reviewed" only when nothing is selected) (checked shortly after each change of the selection or the tracks,
 for the selected nodes and their neighbours only).
 
 Only the frames to proofread are listed (set in the Proofreading settings tab, shown
@@ -102,6 +104,7 @@ from napari_track_edit.proofreading.marks import (
     START,
     MarkPlan,
     apply_marks,
+    confirmed_divisions,
     is_marked,
     mark_text,
     nothing_text,
@@ -195,12 +198,11 @@ MARK_BUTTONS: dict[str, tuple[str, str]] = {
     NODE: (
         "Node reviewed",
         (
-            "Confirm the selected one-node segments (nodes without a continuation link "
-            "before or after them, e.g. a lone node or a daughter that divides at once) "
-            "(qc_node_reviewed), as 'Node correct' does for a 'Segment size' item of one "
-            "node; or unmark them if all are marked already. Nodes of longer segments "
-            "are skipped: their 'Segment size' items are about links, mark those with "
-            "'Incoming link reviewed'."
+            "Confirm the selected nodes themselves: their segmentation and size are "
+            "right (qc_node_reviewed), whatever their links; or unmark them if all are "
+            "marked already. 'Node correct' sets it for a 'Segment size' item of one "
+            "node, and the comparison counts these nodes as not resegmented, split or "
+            "merged (a reliable negative)."
         ),
     ),
     DIVISION: (
@@ -211,9 +213,11 @@ MARK_BUTTONS: dict[str, tuple[str, str]] = {
             "daughter that divides itself stands for its own division). Sets "
             "qc_division_reviewed on the mother and qc_reviewed on every daughter (the "
             "mother→daughter links), so the division lists and the link lists count it "
-            "as reviewed and the comparison and tuning as a reliable negative. If all "
-            "selected divisions are marked already, unmarks both, also a daughter's "
-            "qc_reviewed set before on its own."
+            "as reviewed and the comparison and tuning as a reliable negative. The "
+            "mark counts only while every current daughter has qc_reviewed: a daughter "
+            "added or relinked later opens the division again. If all selected "
+            "divisions are marked already, unmarks both, also a daughter's qc_reviewed "
+            "set before on its own."
         ),
     ),
 }
@@ -223,7 +227,7 @@ MARK_BUTTONS: dict[str, tuple[str, str]] = {
 MARK_TARGETS = {
     START: "a track start (a node without a parent)",
     END: "a track end (a node without children)",
-    NODE: "a one-node segment",
+    NODE: "a node",  # never: it applies to every selected node
     DIVISION: "a dividing node or a daughter",
 }
 
@@ -833,8 +837,9 @@ class ProofreadingWidget(QWidget):
         or its end a child (lifecycle.still_open), "link changed" for a segment of
         one node whose degrees changed since it was listed, "reviewed" when its
         start, end or node is (ReviewItem.review_key). An item of a division list
-        is "reviewed" also when all its divisions' mothers have
-        qc_division_reviewed (ReviewItem.divisions).
+        is "reviewed" also when all its divisions are confirmed: the mother has
+        qc_division_reviewed and every current daughter qc_reviewed
+        (ReviewItem.divisions, marks.confirmed_divisions).
         """
         self._status_pending = False
         tracks = self.session.run_tracks
@@ -866,30 +871,18 @@ class ProofreadingWidget(QWidget):
                 zip(nodes, node_values(tracks, nodes, key), strict=True)
             )
         divided = self._divided_sources(items, current)
-        # the mothers of the division-list items whose links all exist (so their
-        # mothers do): an item is reviewed when all its divisions are confirmed
-        mothers = existing_nodes(
-            tracks,
-            sorted(
-                {
-                    d
-                    for item in items
-                    if item.divisions and all(exists[link] for link in item.links)
-                    for d in item.divisions
-                }
-            ),
+        # the mothers of the division-list items whose links all exist: an item
+        # is reviewed when all its divisions are confirmed (the mother's flag and
+        # every current daughter reviewed, see marks.confirmed_divisions)
+        mothers = sorted(
+            {
+                d
+                for item in items
+                if item.divisions and all(exists[link] for link in item.links)
+                for d in item.divisions
+            }
         )
-        confirmed = (
-            dict(
-                zip(
-                    mothers,
-                    node_values(tracks, mothers, DIVISION_REVIEWED),
-                    strict=True,
-                )
-            )
-            if mothers
-            else {}
-        )
+        confirmed = confirmed_divisions(tracks, mothers, current) if mothers else {}
         result = []
         for item in items:
             marks = reviewed[item.review_key]

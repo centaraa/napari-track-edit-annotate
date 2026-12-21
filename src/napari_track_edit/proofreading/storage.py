@@ -29,12 +29,14 @@ Per node (node attributes, saved with every node):
       link (link-level review items).
     - ``qc_start_reviewed`` / ``qc_end_reviewed`` (bool, annotation): a person
       confirmed the node as a real track start / end ("Track starts and ends").
-    - ``qc_node_reviewed`` (bool, annotation): a person confirmed a one-node
-      segment ("Segment size" items without links of their own).
+    - ``qc_node_reviewed`` (bool, annotation): a person confirmed the node itself,
+      its segmentation and size ("Node reviewed" on any selected node; "Node
+      correct" on a "Segment size" item of one node).
     - ``qc_division_reviewed`` (bool, annotation, on the dividing node): a person
       confirmed the division as a whole, its number of daughters included
       ("Division reviewed" on a selected mother or daughter, or "Links correct" on
-      an item of a division list; both also set qc_reviewed on the daughters).
+      an item of a division list; both also set qc_reviewed on the daughters). It
+      counts only while every current daughter has qc_reviewed.
     - ``qc_interesting`` (bool, annotation): biologically interesting.
     - ``qc_note`` (str, annotation): free text.
 
