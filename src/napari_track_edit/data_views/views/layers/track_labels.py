@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import warnings
 from typing import TYPE_CHECKING
 
@@ -10,6 +11,7 @@ from funtracks.user_actions import UserUpdateSegmentation
 from napari.layers import Labels
 from napari.utils.colormaps import colormap as _cmap_mod
 from napari.utils.notifications import show_info
+from qtpy.QtWidgets import QPushButton
 from tracksdata.nodes import Mask
 
 from napari_track_edit.data_views.keybindings_config import (
@@ -301,6 +303,39 @@ class TrackLabels(ContourLabels):
         self.events.selected_label.disconnect(self._ensure_valid_label)
         _new_label(self, new_track_id=True)
         self.events.selected_label.connect(self._ensure_valid_label)
+
+    def own_new_label_button(self) -> None:
+        """Make the "new" button in napari's layer controls start a new track, like [M].
+
+        napari connects that button straight to its own new_label function, which key
+        bindings cannot override. On the lazy segmentation of a TrackLabels layer it
+        only shows "Calculating empty label on non-numpy array is not supported" and
+        keeps the selected label. On a numpy array it selects max + 1 without a track
+        id, which _ensure_valid_label turns back into the current track's cell in this
+        frame. Either way the next stroke paints onto an existing cell.
+
+        Call this after the layer was added to the viewer, so its controls exist. Does
+        nothing without a Qt viewer (e.g. a bare ViewerModel).
+        """
+
+        window = getattr(self.viewer, "window", None)
+        qt_viewer = getattr(window, "_qt_viewer", None)
+        widgets = getattr(getattr(qt_viewer, "controls", None), "widgets", {})
+        controls = widgets.get(self)
+        button = (
+            controls.findChild(QPushButton, "newLabelButton")
+            if controls is not None
+            else None
+        )
+        if button is None:
+            return
+        with contextlib.suppress(TypeError, RuntimeError):  # nothing connected
+            button.clicked.disconnect()
+        button.clicked.connect(self._on_new_label_button)
+        button.setToolTip("Start a new track with an unused label [M]")
+
+    def _on_new_label_button(self, *_args) -> None:
+        self.tracks_viewer.request_new_track()
 
     def process_click(
         self,
