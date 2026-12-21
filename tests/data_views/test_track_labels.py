@@ -1,6 +1,13 @@
 import numpy as np
 import pytest
+import tracksdata as td
+from funtracks.data_model import Tracks
+from funtracks.utils.tracksdata_utils import create_empty_graph
+from napari.utils.colormaps import DirectLabelColormap
+from tracksdata.nodes._mask import Mask
 
+from napari_track_edit.data_views.views.layers import track_labels
+from napari_track_edit.data_views.views.layers.track_labels import _as_int32
 from napari_track_edit.data_views.views_coordinator.tracks_viewer import TracksViewer
 
 
@@ -668,3 +675,190 @@ def test_label_and_color_stay_usable_after_undo(
     np.testing.assert_array_equal(
         seg_layer.colormap.color_dict[new_label_value], color_before
     )
+
+
+# ---------------------------------------------------------------------------
+# int32 labels data and the colormap overflow patch
+#
+# Two fixes keep node ids above 255 working in the labels layer: the data is
+# forced to int32 (_as_int32), and napari's DirectLabelColormap no longer
+# overflows when casting the selected id into a uint8/uint16 texture dtype.
+# ---------------------------------------------------------------------------
+
+LARGE_IDS = [5, 300, 70000]  # below uint8, above uint8, above uint16
+
+
+@pytest.fixture
+def large_id_tracks() -> Tracks:
+    """Tracks with node ids that do not fit a uint8 or a uint16."""
+    graph = create_empty_graph(
+        node_attributes=[
+            "pos",
+            "area",
+            "track_id",
+            "lineage_id",
+            td.DEFAULT_ATTR_KEYS.MASK,
+            td.DEFAULT_ATTR_KEYS.BBOX,
+        ],
+        edge_attributes=["iou"],
+        ndim=3,
+    )
+    nodes = []
+    for i, node_id in enumerate(LARGE_IDS):
+        bbox = [10 * i, 10 * i, 10 * i + 4, 10 * i + 4]
+        nodes.append(
+            {
+                "t": i,
+                "pos": [10 * i + 1.5, 10 * i + 1.5],
+                "area": 16.0,
+                "track_id": node_id,
+                "lineage_id": node_id,
+                "solution": True,
+                td.DEFAULT_ATTR_KEYS.MASK: Mask(
+                    np.ones((4, 4), dtype=bool), bbox=np.array(bbox, dtype=np.int64)
+                ),
+                td.DEFAULT_ATTR_KEYS.BBOX: np.array(bbox, dtype=np.int64),
+            }
+        )
+    graph.bulk_add_nodes(nodes=nodes, indices=LARGE_IDS)
+    graph._update_metadata(shape=(3, 30, 30))
+    return Tracks(graph=graph, ndim=3, time_attr="t")
+
+
+def test_as_int32_passes_none_and_int32_through_unchanged():
+    assert _as_int32(None) is None
+    data = np.arange(4, dtype=np.int32)
+    assert _as_int32(data) is data
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.uint16, np.int64, np.uint32])
+def test_as_int32_casts_materialized_arrays_and_keeps_large_ids(dtype):
+    data = np.array([0, 5, 300, 70000], dtype=np.int64).astype(dtype)
+    if dtype == np.uint8:
+        data = np.array([0, 5, 200, 255], dtype=dtype)
+
+    result = _as_int32(data)
+
+    assert result.dtype == np.int32
+    np.testing.assert_array_equal(result, data.astype(np.int64))
+
+
+def test_as_int32_rebuilds_lazy_segmentation_with_int32_buffer(large_id_tracks):
+    """The lazy view is rebuilt, not materialized, and renders the same ids."""
+    seg = large_id_tracks.segmentation
+    assert seg.dtype == np.int64
+
+    result = _as_int32(seg)
+
+    assert result is not seg
+    assert type(result) is type(seg)
+    assert result.dtype == np.int32
+    assert result.shape == seg.shape
+    assert result.graph is seg.graph
+    for frame, node_id in enumerate(LARGE_IDS):
+        rendered = np.asarray(result[frame])
+        assert rendered.dtype == np.int32
+        assert set(np.unique(rendered)) == {0, node_id}
+        np.testing.assert_array_equal(rendered, np.asarray(seg[frame]))
+
+
+def test_labels_layer_data_is_int32(viewer, large_id_tracks):
+    tracks_viewer = TracksViewer.get_instance(viewer)
+    tracks_viewer.update_tracks(tracks=large_id_tracks, name="test")
+    seg_layer = tracks_viewer.tracking_layers.seg_layer
+
+    assert seg_layer.data.dtype == np.int32
+    assert int(np.asarray(seg_layer.data[2]).max()) == 70000
+
+    # a refresh pulls the segmentation from the tracks again and must cast again
+    seg_layer._refresh()
+    assert seg_layer.data.dtype == np.int32
+    assert int(np.asarray(seg_layer.data[1]).max()) == 300
+
+
+def test_labels_layer_with_default_ids_is_int32(viewer, solution_tracks_2d):
+    tracks_viewer = TracksViewer.get_instance(viewer)
+    tracks_viewer.update_tracks(tracks=solution_tracks_2d, name="test")
+
+    assert tracks_viewer.tracks.segmentation.dtype == np.int64
+    assert tracks_viewer.tracking_layers.seg_layer.data.dtype == np.int32
+
+
+def _direct_colormap(selection: int) -> DirectLabelColormap:
+    return DirectLabelColormap(
+        color_dict={
+            None: [0, 0, 0, 0],
+            0: [0, 0, 0, 0],
+            5: [1, 0, 0, 1],
+            300: [0, 1, 0, 1],
+            70000: [0, 0, 1, 1],
+        },
+        selection=selection,
+        use_selection=True,
+    )
+
+
+def test_colormap_overflow_patch_is_installed():
+    assert (
+        DirectLabelColormap._selection_as_minimum_dtype
+        is track_labels._safe_selection_as_minimum_dtype
+    )
+
+
+@pytest.mark.parametrize(
+    ("selection", "dtype", "texture_value"),
+    [
+        (300, np.uint8, 3),
+        (70000, np.uint8, 4),
+        (70000, np.uint16, 4),
+    ],
+)
+def test_selected_label_above_texture_dtype_range_does_not_overflow(
+    selection, dtype, texture_value
+):
+    """napari raises OverflowError casting id 300 into uint8 (70000 into uint8 or
+    uint16) with NumPy 2; the patch must return the label's texture value, which
+    is its index in the colormap's sequential mapping (here the 3rd/4th colour)."""
+    colormap = _direct_colormap(selection)
+
+    # the scenario the patch exists for: the unpatched napari code fails here
+    # (skipped should napari fix this itself)
+    try:
+        track_labels._orig_sel_min_dtype(colormap, np.dtype(dtype))
+    except OverflowError:
+        pass
+    else:
+        pytest.skip("this napari version no longer overflows")
+
+    patched = colormap._selection_as_minimum_dtype(np.dtype(dtype))
+
+    assert isinstance(patched, int)
+    assert patched == texture_value
+    # and it agrees with the wide dtype path, where nothing overflows
+    assert patched == track_labels._orig_sel_min_dtype(colormap, np.dtype(np.int32))
+
+
+@pytest.mark.parametrize(
+    ("selection", "dtype"),
+    [(5, np.uint8), (5, np.uint16), (300, np.uint16), (300, np.int32)],
+)
+def test_patch_matches_original_when_there_is_no_overflow(selection, dtype):
+    colormap = _direct_colormap(selection)
+    dtype = np.dtype(dtype)
+
+    assert colormap._selection_as_minimum_dtype(
+        dtype
+    ) == track_labels._orig_sel_min_dtype(colormap, dtype)
+
+
+def test_selecting_a_large_node_id_in_the_labels_layer(viewer, large_id_tracks):
+    """Selecting node 300 / 70000 must not raise and must update the layer."""
+    tracks_viewer = TracksViewer.get_instance(viewer)
+    tracks_viewer.update_tracks(tracks=large_id_tracks, name="test")
+    seg_layer = tracks_viewer.tracking_layers.seg_layer
+
+    for node_id in (300, 70000):
+        tracks_viewer.selected_nodes.add(node_id)
+        assert seg_layer.selected_label == node_id
+        seg_layer.refresh()
+        tracks_viewer.selected_nodes.reset()

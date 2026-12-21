@@ -7,12 +7,14 @@ from qtpy.QtCore import QEvent, QPointF, Qt
 from qtpy.QtGui import QMouseEvent
 from qtpy.QtWidgets import (
     QApplication,
+    QLineEdit,
     QSpinBox,
     QStyleOptionViewItem,
     QWidget,
 )
 
 from napari_track_edit.data_views.views.table.custom_table_widget import (
+    MAX_COMMENT_CHARS,
     AnnotationDelegate,
     ColoredTableWidget,
     TrackTableModel,
@@ -314,6 +316,7 @@ def test_table_widget_keybinds(colored_table_widget, qtbot):
 
 BOOL_SPEC = {"key": "checked", "value_type": "bool"}
 INT_SPEC = {"key": "score", "value_type": "int"}
+STR_SPEC = {"key": "comment", "value_type": "str"}
 
 
 def _column_index(model, name: str) -> int:
@@ -333,7 +336,7 @@ def _graph(tracks):
 
 @pytest.fixture
 def annotation_model():
-    """A model holding one bool and one int manual annotation column."""
+    """A model holding one bool, one int and one str manual annotation column."""
     model = TrackTableModel()
     model.set_table(
         {
@@ -341,9 +344,10 @@ def annotation_model():
             "value": np.array([10.0, 20.0, 30.0]),
             "Checked": np.array([False, True, False]),
             "Score": np.array([0, 5, 7]),
+            "Comment": np.array(["first", "second", "third"]),
         },
         None,
-        {"Checked": BOOL_SPEC, "Score": INT_SPEC},
+        {"Checked": BOOL_SPEC, "Score": INT_SPEC, "Comment": STR_SPEC},
     )
     return model
 
@@ -485,7 +489,7 @@ def test_int_column_uses_spin_box_editor(annotation_model, qtbot):
 
 @pytest.mark.parametrize(
     ("value_type", "default_value", "edited_value"),
-    [("bool", False, True), ("int", 0, 42)],
+    [("bool", False, True), ("int", 0, 42), ("str", "", "needs review")],
 )
 def test_annotation_column_round_trips_to_tracks(
     colored_table_widget, value_type, default_value, edited_value
@@ -513,11 +517,127 @@ def test_annotation_column_round_trips_to_tracks(
     stored = _graph(tracks).nodes[int(node_id)][name]
     if value_type == "bool":
         assert parse_bool(stored) is True
-    else:
+    elif value_type == "int":
         assert int(stored) == edited_value
+    else:
+        assert stored == edited_value
 
     # the edit must not leave the widget stuck in its syncing guard
     assert widget._syncing is False
+
+
+def test_str_annotation_column_is_editable_text(annotation_model):
+    """A str annotation is a free text cell: editable, no check box, shown as is."""
+    model = annotation_model
+    index = model.index(1, _column_index(model, "Comment"))
+
+    assert bool(model.flags(index) & Qt.ItemIsEditable)
+    assert not bool(model.flags(index) & Qt.ItemIsUserCheckable)
+    assert model.data(index, Qt.DisplayRole) == "second"
+    assert model.data(index, Qt.EditRole) == "second"
+    # a comment does not always fit the cell, so it is also served as a tooltip
+    assert model.data(index, Qt.ToolTipRole) == "second"
+    # text columns only accept text edits, not check state changes
+    assert model.setData(index, Qt.Checked, Qt.CheckStateRole) is False
+
+
+def test_str_annotation_edit_updates_model_and_announces_edit(annotation_model, qtbot):
+    model = annotation_model
+    index = model.index(0, _column_index(model, "Comment"))
+
+    with qtbot.waitSignal(model.annotation_edited, timeout=1000) as blocker:
+        assert model.setData(index, "Zellteilung \u00e4\u00f6\u00fc", Qt.EditRole)
+
+    assert blocker.args == [1, "comment", "Zellteilung \u00e4\u00f6\u00fc"]
+    assert model.data(index, Qt.DisplayRole) == "Zellteilung \u00e4\u00f6\u00fc"
+
+    # clearing the comment is an edit too
+    assert model.setData(index, "", Qt.EditRole) is True
+    assert model.data(index, Qt.DisplayRole) == ""
+
+
+def test_str_annotation_longer_than_fixed_width_column_is_not_truncated(
+    annotation_model,
+):
+    """The numpy column may be '<U6'; an edit must not be cut to that width."""
+    model = annotation_model
+    index = model.index(0, _column_index(model, "Comment"))
+    text = "a much longer comment than the column was created with"
+
+    assert model.setData(index, text, Qt.EditRole) is True
+    assert model.data(index, Qt.EditRole) == text
+
+
+def test_str_annotation_is_capped_at_max_comment_chars(annotation_model, qtbot):
+    """Exactly 150 characters are kept, anything beyond is dropped."""
+    assert MAX_COMMENT_CHARS == 150
+    model = annotation_model
+    index = model.index(2, _column_index(model, "Comment"))
+
+    at_limit = "a" * MAX_COMMENT_CHARS
+    assert model.setData(index, at_limit, Qt.EditRole) is True
+    assert model.data(index, Qt.EditRole) == at_limit
+
+    over_limit = "b" * (MAX_COMMENT_CHARS + 25)
+    with qtbot.waitSignal(model.annotation_edited, timeout=1000) as blocker:
+        assert model.setData(index, over_limit, Qt.EditRole) is True
+    assert blocker.args == [3, "comment", "b" * MAX_COMMENT_CHARS]
+    assert model.data(index, Qt.EditRole) == "b" * MAX_COMMENT_CHARS
+
+
+def test_plain_column_rejects_text_edit(annotation_model):
+    """Text edits only reach manual str columns; plain columns stay read only."""
+    model = annotation_model
+    plain_index = model.index(0, _column_index(model, "value"))
+    assert model.setData(plain_index, "text", Qt.EditRole) is False
+
+
+def test_str_column_uses_line_edit_limited_to_max_comment_chars(
+    annotation_model, qtbot
+):
+    """Text annotations are edited in a line edit that stops at the cap."""
+    parent = QWidget()
+    qtbot.addWidget(parent)
+    delegate = AnnotationDelegate(parent)
+    option = QStyleOptionViewItem()
+    index = annotation_model.index(1, _column_index(annotation_model, "Comment"))
+
+    editor = delegate.createEditor(parent, option, index)
+    assert isinstance(editor, QLineEdit)
+    assert editor.maxLength() == MAX_COMMENT_CHARS
+
+    delegate.setEditorData(editor, index)
+    assert editor.text() == "second"
+
+    editor.setText("edited")
+    delegate.setModelData(editor, annotation_model, index)
+    assert annotation_model.data(index, Qt.EditRole) == "edited"
+
+    # typing past the cap is cut by the editor itself
+    editor.clear()
+    editor.insert("c" * (MAX_COMMENT_CHARS + 10))
+    assert len(editor.text()) == MAX_COMMENT_CHARS
+
+    # the other column types keep their own editors
+    int_index = annotation_model.index(0, _column_index(annotation_model, "Score"))
+    assert not isinstance(delegate.createEditor(parent, option, int_index), QLineEdit)
+
+
+def test_str_annotation_column_keeps_default_and_cap_on_graph(colored_table_widget):
+    """A str column created with a default stores it on every node, and an
+    over long edit is capped before it reaches the graph."""
+    widget, tracks_viewer = colored_table_widget
+    tracks = tracks_viewer.tracks
+    widget._create_manual_annotation_column("note", "str", "todo")
+
+    graph = _graph(tracks)
+    assert all(graph.nodes[int(n)]["note"] == "todo" for n in graph.node_ids())
+
+    model = widget._table_widget.model()
+    index = model.index(0, _column_index(model, "note"))
+    node_id = int(model.node_id(0))
+    assert model.setData(index, "d" * (MAX_COMMENT_CHARS + 1), Qt.EditRole) is True
+    assert graph.nodes[node_id]["note"] == "d" * MAX_COMMENT_CHARS
 
 
 def test_pipeline_text_feature_is_shown_read_only(colored_table_widget):
