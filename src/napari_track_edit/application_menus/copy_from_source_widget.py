@@ -1,4 +1,5 @@
 import contextlib
+from functools import partial
 from pathlib import Path
 
 import napari
@@ -34,6 +35,7 @@ from napari_track_edit.data_views.views.layers.track_points import TrackPoints
 from napari_track_edit.data_views.views_coordinator.tracks_viewer import TracksViewer
 from napari_track_edit.data_views.views_coordinator.user_dialogs import (
     confirm_force_operation,
+    run_after_mouse_event,
 )
 
 COPY_ILLUSTRATION = str(
@@ -298,7 +300,7 @@ class CopyFromSourceWidget(QWidget):
         target_layer.mouse_drag_callbacks.append(self._target_callback)
         # expose the copy function so orthogonal-view copies of the target layer can
         # forward their right-clicks to it (see copy_detection_hook in ortho_views.py)
-        target_layer._manual_copy_detection = self._copy_detection
+        target_layer._manual_copy_detection = self._copy_detection_after_click
 
         # keep the tracks layer active, so the editing keybindings (undo, redo, start a
         # new track) apply while copying
@@ -329,9 +331,19 @@ class CopyFromSourceWidget(QWidget):
         def callback(layer, event):
             if event.type == "mouse_press" and event.button == 2:
                 yield from wait_for_release(event)
-                self._copy_detection(event)
+                self._copy_detection_after_click(event)
 
         return callback
+
+    def _copy_detection_after_click(self, event) -> None:
+        """Copy the detection under the cursor once the click is over.
+
+        A copy may ask whether to force it (confirm_force_operation), and the release
+        that triggers it is handled inside napari's mouse drag generator, see
+        run_after_mouse_event.
+        """
+
+        run_after_mouse_event(partial(self._copy_detection, event))
 
     def _copy_detection(self, event) -> None:
         """Copy the label or point that is under the cursor in the source layer into the

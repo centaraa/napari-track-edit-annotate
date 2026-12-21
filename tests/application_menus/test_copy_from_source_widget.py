@@ -7,6 +7,7 @@ import dask.array as da
 import numpy as np
 import pytest
 from napari.layers import Labels, Points
+from qtpy.QtWidgets import QApplication
 
 from napari_track_edit.application_menus.copy_from_source_widget import (
     CopyFromSourceWidget,
@@ -63,6 +64,8 @@ def _drive_callbacks(layer, event, callbacks=None):
         with contextlib.suppress(StopIteration):
             while True:
                 next(generator)
+    # the copy runs once the mouse event is over, see run_after_mouse_event
+    QApplication.processEvents()
 
 
 def _right_click(widget, layer, event):
@@ -223,6 +226,9 @@ def test_copy_waits_for_mouse_release(labels_app):
     event.type = "mouse_release"
     with contextlib.suppress(StopIteration):
         next(generator)
+    # and only once the release is handled, see run_after_mouse_event
+    assert tracks.graph.num_nodes() == n_nodes
+    QApplication.processEvents()
     assert tracks.graph.num_nodes() == n_nodes + 1
 
 

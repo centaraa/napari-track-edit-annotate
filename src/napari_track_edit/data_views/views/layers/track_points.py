@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import warnings
+from functools import partial
 from typing import TYPE_CHECKING
 
 import napari
@@ -10,7 +11,7 @@ from funtracks.data_model import Tracks
 from funtracks.exceptions import InvalidActionError
 from funtracks.user_actions import UserAddNode, UserDeleteNodes, UserUpdateNodesAttrs
 from napari.layers.points._points_mouse_bindings import select
-from napari.utils.notifications import show_info
+from napari.utils.notifications import show_info, show_warning
 from psygnal import Signal
 from psygnal.containers import Selection
 
@@ -26,6 +27,9 @@ from napari_track_edit.data_views.views.layers.click_utils import (
 )
 from napari_track_edit.data_views.views_coordinator.user_dialogs import (
     confirm_force_operation,
+    explain_add_node_conflict,
+    history_state,
+    run_after_mouse_event,
 )
 
 if TYPE_CHECKING:
@@ -277,26 +281,35 @@ class TrackPoints(ZOnlyPoints):
                             )
 
                     except InvalidActionError as e:
+                        # funtracks checks before it changes anything: remove the point
+                        # that was added to the layer only
+                        self._refresh()
                         if e.forceable:
-                            # If the action is invalid but forceable, ask the user if they want to do so
-                            force, always_force = confirm_force_operation(
-                                message=str(e)
+                            # The data event comes from inside napari's "add" mouse drag
+                            # generator, which is still running: never open the dialog
+                            # from here, see run_after_mouse_event.
+                            tracks = self.tracks_viewer.tracks
+                            features = tracks.features
+                            track_id = attributes[features.tracklet_key]
+                            time = int(attributes[features.time_key])
+                            message = explain_add_node_conflict(
+                                tracks,
+                                e,
+                                time=time,
+                                track_id=track_id,
+                                how="adding the point",
                             )
-                            self.tracks_viewer.force = always_force
-                            self._refresh()
-                            if force:
-                                new_node_id = (
-                                    self.tracks_viewer.tracks._get_new_node_ids(1)[0]
+                            run_after_mouse_event(
+                                partial(
+                                    self._ask_force_add,
+                                    tracks,
+                                    history_state(tracks),
+                                    dict(attributes),
+                                    message,
                                 )
-                                UserAddNode(
-                                    self.tracks_viewer.tracks,
-                                    node=new_node_id,
-                                    attributes=attributes,
-                                    force=True,
-                                )
+                            )
                         else:
                             warnings.warn(str(e), stacklevel=2)
-                            self._refresh()
                 else:
                     show_info(
                         "Mixed point and segmentation nodes not allowed: add points by "
@@ -330,6 +343,53 @@ class TrackPoints(ZOnlyPoints):
 
                 else:
                     self._refresh()  # refresh to move points back where they belong
+
+    def _ask_force_add(
+        self,
+        tracks: Tracks,
+        state: tuple[int, int],
+        attributes: dict,
+        message: str,
+    ) -> None:
+        """Ask whether to force adding a point that was rejected, and add it if so.
+
+        Runs after the mouse event is over (see _update_data). The point was removed
+        again already, so declining leaves the tracks as they are.
+        """
+
+        def still_applies() -> bool:
+            current = self.tracks_viewer.tracks
+            return current is tracks and history_state(current) == state
+
+        stale = (
+            "The tracks changed before the point could be added, so it was not "
+            "added. Add it again to retry."
+        )
+        if not still_applies():
+            show_warning(stale)
+            return
+
+        force, always_force = confirm_force_operation(message=message)
+        self.tracks_viewer.force = always_force
+        if not force:
+            return
+        if not still_applies():
+            show_warning(stale)
+            return
+
+        with (
+            self.tracks_viewer.viewer_interaction(),
+            self.tracks_viewer.center_node.blocked(),
+        ):
+            try:
+                UserAddNode(
+                    tracks,
+                    node=tracks._get_new_node_ids(1)[0],
+                    attributes=attributes,
+                    force=True,
+                )
+            except InvalidActionError as e:
+                show_warning(f"Could not force adding the point: {e}")
 
     def _update_selection(self):
         """Replaces the list of selected_nodes with the selection provided by the user"""

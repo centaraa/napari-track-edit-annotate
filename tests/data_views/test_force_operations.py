@@ -116,6 +116,7 @@ def test_on_paint_invalid_action_upstream_division1_forceable(
     viewer,
     solution_tracks_3d_with_division,
     monkeypatch,
+    qtbot,
     confirm_response,
     expect_force_retry,
 ):
@@ -180,6 +181,11 @@ def test_on_paint_invalid_action_upstream_division1_forceable(
     seg_layer.selected_label = max(tracks.graph_solution.node_ids()) + 1  # = 5
 
     seg_layer._on_paint(event)
+    # the stroke is reverted right away, the question comes once the mouse event is
+    # over (see run_after_mouse_event)
+    assert tracks.graph_solution.num_nodes() == initial_node_count
+    undo_mock.assert_called_once()
+    qtbot.wait(10)
 
     # Verify graph state based on user's choice
     if expect_force_retry:
@@ -189,10 +195,10 @@ def test_on_paint_invalid_action_upstream_division1_forceable(
     else:
         # User declined force: graph unchanged
         assert tracks.graph_solution.num_nodes() == initial_node_count
-    # In both error paths: super().undo() is called before force retry or decline;
-    # _refresh is called (via tracks.refresh signal after success, or explicitly on decline)
+    # In both error paths the stroke is reverted (super().undo() and _refresh) before
+    # the question; forcing refreshes once more, via the tracks.refresh signal
     undo_mock.assert_called_once()
-    seg_layer._refresh.assert_called_once()
+    assert seg_layer._refresh.call_count == (2 if expect_force_retry else 1)
 
     ### 2) Control case (no dialog triggered)
     # Reset mocks
@@ -226,6 +232,7 @@ def test_on_paint_invalid_action_upstream_division2_forceable(
     viewer,
     solution_tracks_3d_with_division,
     monkeypatch,
+    qtbot,
     confirm_response,
     expect_force_retry,
 ):
@@ -286,6 +293,11 @@ def test_on_paint_invalid_action_upstream_division2_forceable(
     seg_layer.selected_label = max(tracks.graph_solution.node_ids()) + 1  # = 5
 
     seg_layer._on_paint(event)
+    # the stroke is reverted right away, the question comes once the mouse event is
+    # over (see run_after_mouse_event)
+    assert tracks.graph_solution.num_nodes() == initial_node_count
+    undo_mock.assert_called_once()
+    qtbot.wait(10)
 
     # Verify graph state based on user's choice
     if expect_force_retry:
@@ -295,10 +307,10 @@ def test_on_paint_invalid_action_upstream_division2_forceable(
     else:
         # User declined force: graph unchanged
         assert tracks.graph_solution.num_nodes() == initial_node_count
-    # In both error paths: super().undo() is called before force retry or decline;
-    # _refresh is called (via tracks.refresh signal after success, or explicitly on decline)
+    # In both error paths the stroke is reverted (super().undo() and _refresh) before
+    # the question; forcing refreshes once more, via the tracks.refresh signal
     undo_mock.assert_called_once()
-    seg_layer._refresh.assert_called_once()
+    assert seg_layer._refresh.call_count == (2 if expect_force_retry else 1)
 
     ### 2) Control case (no dialog triggered)
     # Reset mocks

@@ -315,9 +315,12 @@ def test_update_data_with_seg_layer(viewer, solution_tracks_2d):
 
 
 def test_update_data_invalid_action_forceable(
-    viewer, solution_tracks_2d_without_segmentation, monkeypatch
+    viewer, solution_tracks_2d_without_segmentation, monkeypatch, qtbot
 ):
-    """Test _update_data handles forceable InvalidActionError by retrying with force=True."""
+    """Test _update_data handles forceable InvalidActionError by retrying with force=True.
+
+    The question is asked once the mouse event is over (see run_after_mouse_event).
+    """
 
     tracks_viewer = TracksViewer.get_instance(viewer)
     tracks_viewer.update_tracks(
@@ -342,11 +345,19 @@ def test_update_data_invalid_action_forceable(
     new_point = np.array([[2, 50, 50]])
     event = MockEvent(action="added", value=new_point)
     points_layer._update_data(event)
-
-    # Node should have been added despite the initial forceable error
+    # not asked yet
     assert (
         solution_tracks_2d_without_segmentation.graph_solution.num_nodes()
-        == initial_node_count + 1
+        == initial_node_count
+    )
+
+    # Node should have been added despite the initial forceable error
+    qtbot.waitUntil(
+        lambda: (
+            solution_tracks_2d_without_segmentation.graph_solution.num_nodes()
+            == initial_node_count + 1
+        ),
+        timeout=2000,
     )
 
 
