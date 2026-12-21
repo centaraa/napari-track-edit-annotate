@@ -28,14 +28,21 @@ that the picture itself shows the problem, at a glance and without reading numbe
 - track start / end: the track beginning (ending) at the node, the candidate parents
   (children) dashed by frame and distance; filled: a free one (itself an end/start).
 
-Colour by severity (grey normal, amber notable, red at or over the list threshold);
-the score that put the item on the list is outlined. A very short value is drawn
-under each icon; the tooltip (set by the panel) has the full numbers.
+Each icon has a caption above it (one or two words, problems.KIND_CAPTIONS, the
+same names as in the legend) and the real quantity with its unit under it, with its
+z-score where there is one ("6.2 µm · z 4.9", on two lines where one is too narrow);
+the tooltip (set by the panel) has the full numbers.
+
+Colour by severity (grey normal, amber notable, red at or over the list threshold):
+the glyph, the value and the frame. A notable or bad icon has a thin frame in its
+colour; the score that put the item on the list (the trigger) a thick one, so that
+the frame and the value under it always agree.
 
 One pure function per glyph, ``draw_<kind>(painter, rect, params, style)``, which
 never raises for NaN, 0 or inf values (they are replaced by neutral values, drawn
 grey). Rendered icons are cached by (kind, rounded values, severity, outline, value,
-size, devicePixelRatio, theme), so showing an item draws only icons not seen before.
+size, devicePixelRatio, theme, caption), so showing an item draws only icons not
+seen before.
 """
 
 from __future__ import annotations
@@ -46,7 +53,16 @@ from dataclasses import dataclass
 from functools import lru_cache
 
 from qtpy.QtCore import QPointF, QRectF, Qt
-from qtpy.QtGui import QBrush, QColor, QFont, QPainter, QPainterPath, QPen, QPixmap
+from qtpy.QtGui import (
+    QBrush,
+    QColor,
+    QFont,
+    QFontMetricsF,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+)
 from qtpy.QtWidgets import QLabel
 
 from napari_track_edit.proofreading.problems import (
@@ -56,6 +72,7 @@ from napari_track_edit.proofreading.problems import (
     DIV_SEP_KIND,
     DIV_SIZE_KIND,
     END_KIND_ICON,
+    KIND_CAPTIONS,
     KIND_LABELS,
     MISSED_KIND,
     NORMAL,
@@ -67,15 +84,29 @@ from napari_track_edit.proofreading.problems import (
     START_KIND_ICON,
     STEP_KIND,
     SWAP_KIND,
+    VALUE_SEPARATOR,
     Problem,
 )
 
 #: Side of an icon's picture, in logical pixels (the value is drawn below it).
 ICON_SIZE = 34
-#: Height of the value under the picture, in logical pixels.
+#: Height of one line of the value under the picture, in logical pixels.
 TEXT_HEIGHT = 12
-#: Extra width of an icon for its value (e.g. "0.82 d/f" is wider than the picture).
+#: Height of the caption above the picture, in logical pixels.
+CAPTION_HEIGHT = 11
+#: Extra width of an icon for its caption and value: the narrowest icon is
+#: ICON_SIZE + TEXT_MARGIN wide, a wider caption or value widens it up to
+#: MAX_WIDTH (and is elided beyond), so that a row of icons fits the panel.
 TEXT_MARGIN = 10
+MAX_WIDTH = 62
+#: Font sizes of the caption and the value, in logical pixels; a caption too wide
+#: for MAX_WIDTH is drawn smaller, down to MIN_CAPTION_PIXELS, before it is elided.
+CAPTION_PIXELS = 9
+MIN_CAPTION_PIXELS = 7
+VALUE_PIXELS = TEXT_HEIGHT - 2
+#: Frame widths: a notable or bad icon, and the trigger (the primary problem).
+FRAME_WIDTH = 1.0
+PRIMARY_FRAME_WIDTH = 2.4
 #: Rendered icons kept (see problem_pixmap).
 CACHE_SIZE = 1024
 
@@ -611,6 +642,94 @@ def _rounded(value: float):
     return float(f"{value:.3g}")
 
 
+def _font(pixels: int, bold: bool) -> QFont:
+    font = QFont()
+    font.setPixelSize(pixels)
+    font.setBold(bold)
+    return font
+
+
+@dataclass(frozen=True)
+class IconLayout:
+    """Where the parts of an icon go (logical pixels).
+
+    Attributes:
+        width: The icon's width: ICON_SIZE + TEXT_MARGIN up to MAX_WIDTH.
+        height: Caption, picture and value lines.
+        top: Height of the caption above the picture (0 without one).
+        caption: The caption ("" for none; elided only if it is too wide even in
+            the smallest caption font).
+        caption_pixels: The caption's font size (CAPTION_PIXELS, smaller for a
+            long caption).
+        lines: The value's lines (elided to the width): one, or the quantity and
+            its z-score on two where one line is too wide.
+    """
+
+    width: int
+    height: int
+    top: int
+    caption: str
+    caption_pixels: int
+    lines: tuple[str, ...]
+
+
+def icon_layout(
+    caption: str,
+    value_text: str,
+    size: int = ICON_SIZE,
+    primary: bool = False,
+    bad: bool = False,
+) -> IconLayout:
+    """The layout of an icon with this caption and value (see IconLayout): as
+    narrow as the picture allows, the value on two lines where it is wider than
+    that ("6.2 µm" over "z 4.9")."""
+    value_metrics = QFontMetricsF(_font(VALUE_PIXELS, bad))
+    narrow = size + TEXT_MARGIN
+    widest = max(MAX_WIDTH, narrow)
+    # the whole caption: smaller rather than cut ("Daughter sizes" in bold)
+    caption_pixels = CAPTION_PIXELS
+    caption_metrics = QFontMetricsF(_font(caption_pixels, primary))
+    while (
+        caption
+        and caption_pixels > MIN_CAPTION_PIXELS
+        and caption_metrics.horizontalAdvance(caption) + 3 > widest
+    ):
+        caption_pixels -= 1
+        caption_metrics = QFontMetricsF(_font(caption_pixels, primary))
+    lines = [value_text] if value_text else []
+    parts = value_text.split(VALUE_SEPARATOR)
+    if len(parts) > 1 and value_metrics.horizontalAdvance(value_text) + 2 > narrow:
+        lines = [part.strip() for part in parts]
+    needed = max(
+        [caption_metrics.horizontalAdvance(caption) if caption else 0.0]
+        + [value_metrics.horizontalAdvance(line) for line in lines]
+    )
+    width = int(min(max(math.ceil(needed + 3), narrow), widest))
+    caption = (
+        caption_metrics.elidedText(caption, Qt.ElideRight, width) if caption else ""
+    )
+    lines = [value_metrics.elidedText(line, Qt.ElideRight, width) for line in lines]
+    top = CAPTION_HEIGHT if caption else 0
+    return IconLayout(
+        width,
+        top + size + TEXT_HEIGHT * len(lines),
+        top,
+        caption,
+        caption_pixels,
+        tuple(lines),
+    )
+
+
+def frame_pen(severity: int, primary: bool, style: Style) -> QPen | None:
+    """The frame of an icon: thick for the trigger (the primary problem), thin for
+    a notable or bad one, in the severity colour; none for a normal one."""
+    if primary:
+        return _pen(style.accent, PRIMARY_FRAME_WIDTH)
+    if severity > NORMAL:
+        return _pen(style.accent, FRAME_WIDTH)
+    return None
+
+
 def paint_icon(
     p: QPainter,
     kind: str,
@@ -620,35 +739,61 @@ def paint_icon(
     value_text: str,
     size: int = ICON_SIZE,
     dark: bool = True,
+    caption: bool = True,
+    layout: IconLayout | None = None,
 ) -> None:
-    """Paint one icon at (0, 0): a tile with the glyph, outlined when primary, and
-    the value under it (logical pixels: size + TEXT_MARGIN wide, size + TEXT_HEIGHT
-    high; the tile centred)."""
+    """Paint one icon at (0, 0): the caption, a tile with the glyph framed by
+    severity (see frame_pen), and the value under it (see icon_layout; the tile
+    centred)."""
     style = style_for(severity, dark)
+    if layout is None:
+        layout = icon_layout(
+            KIND_CAPTIONS.get(kind, kind) if caption else "",
+            value_text,
+            size,
+            primary,
+            severity == BAD,
+        )
     p.setRenderHint(QPainter.Antialiasing, True)
-    left = TEXT_MARGIN / 2
-    tile = QRectF(left + 0.75, 0.75, size - 1.5, size - 1.5)
+    width = layout.width
+    if layout.caption:
+        p.setFont(_font(layout.caption_pixels, primary))
+        p.setPen(style.foreground if primary else style.neutral)
+        p.drawText(
+            QRectF(0.0, 0.0, width, layout.top),
+            Qt.AlignHCenter | Qt.AlignBottom,
+            layout.caption,
+        )
+    inset = PRIMARY_FRAME_WIDTH / 2
+    tile = QRectF(
+        (width - size) / 2 + inset,
+        layout.top + inset,
+        size - 2 * inset,
+        size - 2 * inset,
+    )
     background = QColor(style.foreground)
     background.setAlphaF(0.07)
-    p.setPen(_pen(style.accent, 1.6) if primary else Qt.NoPen)
+    pen = frame_pen(severity, primary, style)
+    p.setPen(pen if pen is not None else Qt.NoPen)
     p.setBrush(QBrush(background))
     p.drawRoundedRect(tile, 4.0, 4.0)
     glyph = GLYPHS.get(kind)
     if glyph is not None:
         p.save()
         p.setClipRect(tile)
-        glyph(p, tile.adjusted(2.0, 2.0, -2.0, -2.0), params, style)
+        glyph(p, tile.adjusted(1.6, 1.6, -1.6, -1.6), params, style)
         p.restore()
-    if value_text:
-        font = QFont(p.font())
-        font.setPixelSize(TEXT_HEIGHT - 2)
-        font.setBold(severity == BAD)
-        p.setFont(font)
+    if layout.lines:
+        p.setFont(_font(VALUE_PIXELS, severity == BAD))
         p.setPen(style.accent if severity > NORMAL else style.neutral)
-        width = size + TEXT_MARGIN
-        text = QRectF(0.0, size, width, TEXT_HEIGHT)
-        elided = p.fontMetrics().elidedText(value_text, Qt.ElideRight, int(width))
-        p.drawText(text, Qt.AlignHCenter | Qt.AlignVCenter, elided)
+        y = layout.top + size
+        for line in layout.lines:
+            p.drawText(
+                QRectF(0.0, y, width, TEXT_HEIGHT),
+                Qt.AlignHCenter | Qt.AlignVCenter,
+                line,
+            )
+            y += TEXT_HEIGHT
 
 
 @lru_cache(maxsize=CACHE_SIZE)
@@ -661,24 +806,49 @@ def _render(
     size: int,
     dpr: float,
     dark: bool,
+    caption: bool,
 ) -> QPixmap:
-    width, height = size + TEXT_MARGIN, size + TEXT_HEIGHT
-    pixmap = QPixmap(max(round(width * dpr), 1), max(round(height * dpr), 1))
+    layout = icon_layout(
+        KIND_CAPTIONS.get(kind, kind) if caption else "",
+        value_text,
+        size,
+        primary,
+        severity == BAD,
+    )
+    pixmap = QPixmap(
+        max(round(layout.width * dpr), 1), max(round(layout.height * dpr), 1)
+    )
     pixmap.setDevicePixelRatio(dpr)
     pixmap.fill(Qt.transparent)
     values = {k: (math.nan if v is None else v) for k, v in params}
     painter = QPainter(pixmap)
     try:
-        paint_icon(painter, kind, values, severity, primary, value_text, size, dark)
+        paint_icon(
+            painter,
+            kind,
+            values,
+            severity,
+            primary,
+            value_text,
+            size,
+            dark,
+            caption,
+            layout,
+        )
     finally:
         painter.end()
     return pixmap
 
 
 def problem_pixmap(
-    problem: Problem, size: int = ICON_SIZE, dpr: float = 1.0, dark: bool = True
+    problem: Problem,
+    size: int = ICON_SIZE,
+    dpr: float = 1.0,
+    dark: bool = True,
+    caption: bool = True,
 ) -> QPixmap:
-    """The icon of a problem (cached: the same values give the same pixmap)."""
+    """The icon of a problem, with its caption above it unless ``caption`` is
+    False (cached: the same values give the same pixmap)."""
     params = tuple((k, _rounded(v)) for k, v in problem.params)
     return _render(
         problem.kind,
@@ -689,6 +859,7 @@ def problem_pixmap(
         int(size),
         round(float(dpr), 2) or 1.0,
         bool(dark),
+        bool(caption),
     )
 
 
@@ -698,7 +869,8 @@ def cache_info():
 
 
 class ProblemIcon(QLabel):
-    """One problem's icon in the panel, with the full numbers as its tooltip.
+    """One problem's icon in the panel (caption, picture, value), with the full
+    numbers as its tooltip.
 
     Attributes:
         problem: The problem shown (kind, severity, values; for tests too).

@@ -8,8 +8,11 @@ time: the next one to fix. The full list can be shown too.
 The item to fix is shown as small pictures, one per problem and one row per link
 (application_menus.problem_icons draws them, proofreading.problems finds the problems):
 what is wrong is seen at a glance, e.g. a size that flickers up and down over three
-links, which a line of numbers per link hides. The score that put the item on the
-list is outlined; scores in their normal range are left out. "Details" shows every
+links, which a line of numbers per link hides. Each icon has a caption above it and
+the real quantity (with its z-score) under it; notable and bad icons have a thin
+frame in their colour, the score that put the item on the list a thick one; scores
+in their normal range are left out. "?" opens the legend of the icons
+(application_menus.problem_legend). "Details" shows every
 number of every link as text (to read exactly and copy) and the normal scores' icons
 too. The icons of an item are built once when it is shown, not on every status
 refresh (see _show_problems).
@@ -50,11 +53,13 @@ from qtpy.QtWidgets import (
     QProgressBar,
     QPushButton,
     QTableView,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
 from napari_track_edit.application_menus.problem_icons import (
+    CAPTION_HEIGHT,
     ProblemIcon,
     problem_pixmap,
 )
@@ -424,7 +429,16 @@ class ProofreadingWidget(QWidget):
             "range (grey)."
         )
         self.details.toggled.connect(self._on_details_toggled)
-        layout.addWidget(self.details)
+        details_row = QHBoxLayout()
+        details_row.addWidget(self.details)
+        self.legend_button = QToolButton()
+        self.legend_button.setText("?")
+        self.legend_button.setToolTip("What do the icons mean?")
+        self.legend_button.setAccessibleName("What do the icons mean?")
+        self.legend_button.clicked.connect(self.open_legend)
+        details_row.addWidget(self.legend_button)
+        details_row.addStretch(1)
+        layout.addLayout(details_row)
         self.details_label = QLabel("")
         self.details_label.setWordWrap(True)
         self.details_label.setTextFormat(Qt.PlainText)
@@ -1112,7 +1126,13 @@ class ProofreadingWidget(QWidget):
         )
         name.setTextFormat(Qt.RichText)
         name.setMinimumWidth(ROW_LABEL_WIDTH)
-        line.addWidget(name)
+        if shown:
+            # level with the pictures, below the captions; icons of different
+            # heights (one or two value lines) aligned at the top
+            name.setContentsMargins(0, CAPTION_HEIGHT, 0, 0)
+            line.addWidget(name, 0, Qt.AlignTop)
+        else:
+            line.addWidget(name)
         if not row.scored:
             line.addWidget(QLabel("not scored (changed since the scoring)"))
         elif not shown:
@@ -1122,10 +1142,19 @@ class ProofreadingWidget(QWidget):
         for problem in shown:
             icon = ProblemIcon(problem, problem_pixmap(problem, dpr=dpr, dark=dark))
             self.icon_labels.append(icon)
-            line.addWidget(icon)
+            line.addWidget(icon, 0, Qt.AlignTop)
         line.addStretch(1)
         widget.setLayout(line)
         return widget
+
+    def open_legend(self) -> None:
+        """The "?" button: what the icons mean (application_menus.problem_legend,
+        imported only when asked for)."""
+        from napari_track_edit.application_menus.problem_legend import (
+            open_problem_legend,
+        )
+
+        open_problem_legend(self)
 
     def _on_details_toggled(self, on: bool) -> None:
         self.details_label.setVisible(on)

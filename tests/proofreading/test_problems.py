@@ -34,12 +34,14 @@ from napari_track_edit.proofreading.problems import (
     START_KIND_ICON,
     STEP_KIND,
     SWAP_KIND,
+    VALUE_SEPARATOR,
     Problem,
     ProblemContext,
     jump_back,
     longest_flicker,
     severity,
     size_flicker,
+    with_z,
 )
 from napari_track_edit.proofreading.review import (
     ABOVE,
@@ -199,7 +201,7 @@ class _Scene:
             nodes.append(node)
         return nodes
 
-    def snapshot(self) -> TracksSnapshot:
+    def snapshot(self, has_scale: bool = True) -> TracksSnapshot:
         sizes = np.asarray(self.sizes)
         return TracksSnapshot.from_arrays(
             self.ids,
@@ -207,7 +209,7 @@ class _Scene:
             self.pos,
             self.tracks,
             self.edges,
-            has_scale=True,
+            has_scale=has_scale,
             diameters=np.sqrt(4 * sizes / np.pi),
             sizes=sizes,
             default_diameter=11.0,
@@ -358,7 +360,7 @@ def test_items_of_every_list_get_their_primary_icon(scene, key):
         for p in problems:
             if p.primary and p.kind != SEGMENT_KIND:
                 assert p.severity == BAD, (key, p)
-            assert p.tooltip
+            assert p.tooltip.startswith(p.caption), p.tooltip
             assert isinstance(p.value_text, str)
 
 
@@ -371,7 +373,10 @@ def test_flicker_item_has_size_icons_and_the_hint(scene):
     link_rows = [r for r in rows if r.link is not None]
     assert [r.link for r in link_rows] == list(item.links)
     sizes = [next(p for p in r.problems if p.kind == SIZE_KIND) for r in link_rows]
-    assert [p.value_text for p in sizes] == ["×2.8", "×0.37", "×2.8", "×0.35"]
+    # the size change and its z-score
+    quantities = [p.value_text.split(VALUE_SEPARATOR)[0] for p in sizes]
+    assert quantities == ["×2.8", "×0.37", "×2.8", "×0.35"]
+    assert all(VALUE_SEPARATOR + "z " in p.value_text for p in sizes)
     assert all(p.severity == BAD and p.primary for p in sizes)
     assert sizes[0].param("ratio") == pytest.approx(math.log2(2.76))
     assert "Size jumps to 2.76× the previous nucleus" in sizes[0].tooltip
@@ -390,7 +395,9 @@ def test_jump_item_has_step_icon_with_the_steps_around_and_the_hint(scene):
     row = context.link_row(item, item.links[0])
     step = next(p for p in row.problems if p.kind == STEP_KIND)
     assert step.primary and step.severity == BAD
-    assert step.value_text.startswith("z ")
+    # the real step with its unit, then its z-score
+    assert step.value_text.startswith("42.0 µm" + VALUE_SEPARATOR + "z ")
+    assert step.tooltip.startswith("Step: step length 42.0 µm/frame")
     # the steps before and after are the track's normal 2 µm/frame
     assert step.param("prev") == pytest.approx(2.0)
     assert step.param("step") == pytest.approx(math.hypot(40.0 + 2.0, 0.0))
@@ -420,6 +427,9 @@ def test_rel_step_icon_has_the_drift(scene):
     assert rel.param("dx") == pytest.approx(2.0 / 11.28, rel=0.05)
     assert rel.param("dy") == pytest.approx(0.0, abs=1e-6)
     assert rel.param("mx") > 3.0
+    quantity, z = rel.value_text.split(VALUE_SEPARATOR)
+    assert quantity.endswith(" d/f") and z.startswith("z ")
+    assert rel.tooltip.startswith("Rel. step (relative step): ")
 
 
 def test_division_items_show_the_division(scene):
@@ -543,10 +553,48 @@ def test_scores_not_aligned_with_the_snapshot(scene):
     (item,) = [i for i in items if i.links[0][0] in found["flicker"]]
     row = context.link_row(item, item.links[0])
     size = next(p for p in row.problems if p.kind == SIZE_KIND)
-    assert size.value_text == "×2.8"
+    assert size.value_text.split(VALUE_SEPARATOR)[0] == "×2.8"
     # the drift is not used without aligned scores: the arrow of the nucleus only
     rel = next(p for p in row.problems if p.kind == REL_STEP_KIND)
     assert math.isnan(rel.param("dx"))
+
+
+def test_captions_and_values_with_z():
+    assert {k: Problem(k, NORMAL, False, "", "").caption for k in KINDS} == {
+        STEP_KIND: "Step",
+        REL_STEP_KIND: "Rel. step",
+        SIZE_KIND: "Size",
+        SWAP_KIND: "Swap",
+        AMBIGUITY_KIND: "Ambiguity",
+        SKIP_KIND: "Skipped",
+        SEGMENT_KIND: "Segment",
+        DIV_SEP_KIND: "Daughters",
+        DIV_SIZE_KIND: "Daughter sizes",
+        CASCADE_KIND: "Cascade",
+        MISSED_KIND: "Missed div.",
+        START_KIND_ICON: "Start",
+        END_KIND_ICON: "End",
+    }
+    assert with_z("6.2 µm", 4.94) == "6.2 µm · z 4.9"
+    assert with_z("6.2 µm", math.nan) == "6.2 µm"
+    assert with_z("", 6.35) == with_z("–", 6.35) == "z 6.3"
+    assert with_z("", math.nan) == ""
+
+
+def test_step_value_in_pixels_without_a_scale():
+    """The step's unit is px for tracks without a voxel size, as in Details."""
+    s = _Scene()
+    a = s.node(0, 0, 0, 1)
+    b = s.node(1, 0, 6, 1)
+    s.edges.append((a, b))
+    snap = s.snapshot(has_scale=False)
+    ctx = ProblemContext(snap, compute_link_scores(snap), default_thresholds())
+    item = ReviewItem(
+        feature=STEP, score=6.0, links=((a, b),), track_id=1, time_range=(0, 1)
+    )
+    step = next(p for p in ctx.link_row(item, (a, b)).problems if p.kind == STEP_KIND)
+    assert step.value_text.startswith("6.0 px")
+    assert "µm" not in step.value_text and "px/frame" in step.tooltip
 
 
 def test_shown_by_default():

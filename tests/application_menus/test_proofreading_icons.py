@@ -4,18 +4,26 @@ and that the panel's buttons still step through the items.
 
 Set NTE_ICON_PNG_DIR to a folder to also save screenshots of example panels there
 (see test_save_example_panels), e.g. a synthetic version of a flickering
-segmentation (sizes x2.76, x0.37, x2.81 on consecutive links).
+segmentation (sizes x2.76, x0.37, x2.81 on consecutive links) and of a jump listed
+by its relative step (step z 4.9, relative step z 6.4).
 """
 
 from __future__ import annotations
 
 import os
+import re
+import sys
+import types
 from pathlib import Path
 
 import pytest
 from funtracks.data_model import Tracks
 from funtracks.utils.tracksdata_utils import create_empty_graph
 
+from napari_track_edit.application_menus.problem_icons import (
+    CAPTION_HEIGHT,
+    ICON_SIZE,
+)
 from napari_track_edit.application_menus.proofreading_session import (
     LIST_KEYS,
     ProofreadingSession,
@@ -26,13 +34,18 @@ from napari_track_edit.application_menus.proofreading_widget import (
 from napari_track_edit.data_views.views_coordinator.tracks_viewer import TracksViewer
 from napari_track_edit.proofreading.divisions import DIV_SEP_MIN
 from napari_track_edit.proofreading.problems import (
+    AMBIGUITY_KIND,
     BAD,
     DIV_SEP_KIND,
     END_KIND_ICON,
+    NORMAL,
+    REL_STEP_KIND,
     SIZE_KIND,
     START_KIND_ICON,
     STEP_KIND,
     SWAP_KIND,
+    Problem,
+    ProblemRow,
 )
 from napari_track_edit.proofreading.review import LIFECYCLE
 from napari_track_edit.proofreading.scores import SCORE, SIZE_RATIO, STEP_Z, SWAP
@@ -169,11 +182,12 @@ def test_flicker_item_shows_one_size_icon_per_link_and_the_pattern(panel):
     links = [row.link for row in widget.problem_rows if row.link is not None]
     assert links == list(item.links)
     sizes = _icons(widget, SIZE_KIND)
-    assert [i.problem.value_text for i in sizes] == ["×2.8", "×0.37", "×2.8", "×0.35"]
+    # the size change, then its z-score
+    quantities = [i.problem.value_text.split(" · ")[0] for i in sizes]
+    assert quantities == ["×2.8", "×0.37", "×2.8", "×0.35"]
+    assert all(" · z " in i.problem.value_text for i in sizes)
     assert all(i.problem.primary and i.problem.severity == BAD for i in sizes)
-    assert (
-        sizes[0].toolTip().startswith("Size change: Size jumps to 2.76× the previous")
-    )
+    assert sizes[0].toolTip().startswith("Size: Size jumps to 2.76× the previous")
     assert "merge" in sizes[0].toolTip()
     assert "Size drops to 0.37×" in sizes[1].toolTip()
     # the pattern the text hid
@@ -237,7 +251,7 @@ def test_swap_division_and_lifecycle_items(panel):
     _select_item_with(widget, named["end"][-1])
     (end,) = _icons(widget, END_KIND_ICON)
     assert end.problem.primary
-    assert end.toolTip().startswith("Track end in mid-movie")
+    assert end.toolTip().startswith("End: track end in mid-movie")
     # a node-level item has no link rows
     assert all(row.link is None for row in widget.problem_rows)
     _select_item_with(widget, named["start"][0])
@@ -272,6 +286,38 @@ def test_buttons_still_step_through_the_items(panel, qtbot):
     now = widget.item_at(widget._selected_row())
     assert now is not first
     assert [r.link for r in widget.problem_rows if r.link] == list(now.links)[:8]
+
+
+def test_icons_have_captions_values_with_units_and_fit_the_panel(panel):
+    """Every icon has its caption above it, the step its length in µm and its
+    z-score under it; with Details on, the widest row still fits the panel."""
+    widget, _, named = panel
+    _list_by(widget, SCORE, 3.0)
+    _select_item_with(widget, named["jump"][6])
+    widget.details.setChecked(True)
+    assert widget.icon_labels
+    for icon in widget.icon_labels:
+        height = icon.pixmap().height() / icon.pixmap().devicePixelRatio()
+        assert height >= CAPTION_HEIGHT + ICON_SIZE  # caption above the picture
+        assert icon.toolTip().startswith(icon.problem.caption)
+    step = _icons(widget, STEP_KIND)[0].problem
+    assert re.match(r"\d+\.\d µm · z \d+\.\d$", step.value_text), step.value_text
+    assert widget.problems_box.sizeHint().width() <= 440
+
+
+def test_legend_button_opens_the_legend(panel, monkeypatch):
+    """ "?" next to Details opens the legend (its module is imported only then)."""
+    widget, _, _ = panel
+    opened = []
+    legend = types.ModuleType("problem_legend")
+    legend.open_problem_legend = opened.append
+    monkeypatch.setitem(
+        sys.modules, "napari_track_edit.application_menus.problem_legend", legend
+    )
+    assert widget.legend_button.text() == "?"
+    assert widget.legend_button.toolTip() == "What do the icons mean?"
+    widget.legend_button.click()
+    assert opened == [widget]
 
 
 def test_icons_are_not_rebuilt_when_only_the_status_changes(panel):
@@ -335,5 +381,54 @@ def test_save_example_panels(panel, qtbot):
         _list_by(widget, key, threshold)
         _select_item_with(widget, node)
         widget.details.setChecked(details)
+        qtbot.wait(50)
+        assert box.grab().save(str(folder / f"panel_{name}.png"))
+    # the user's case (link 9773→9804, listed by its largest z-score 6.35): a jump
+    # whose step (z 4.9) is red but did not list it, and whose relative step (z 6.4)
+    # did (thick frame); the step now has a thin red frame too
+    step = Problem(
+        STEP_KIND,
+        BAD,
+        False,
+        "6.2 µm · z 4.9",
+        "",
+        tuple(
+            sorted(
+                {
+                    "py": 0.3,
+                    "px": -1.4,
+                    "ty": 2.6,
+                    "tx": 5.6,
+                    "ny": 2.9,
+                    "nx": 7.0,
+                }.items()
+            )
+        ),
+    )
+    rel = Problem(
+        REL_STEP_KIND,
+        BAD,
+        True,
+        "0.92 d/f · z 6.4",
+        "",
+        (("dx", 0.15), ("dy", 0.0), ("mx", 0.8), ("my", 0.45)),
+    )
+    normal = [
+        Problem(SIZE_KIND, NORMAL, False, "×1.1 · z 0.4", "", (("ratio", 0.12),)),
+        Problem(SWAP_KIND, NORMAL, False, "0.21", "", (("value", 0.21),)),
+        Problem(AMBIGUITY_KIND, NORMAL, False, "0.35", "", (("value", 0.35),)),
+    ]
+    row = ProblemRow("9773→9804", "t 41→42", (step, rel, *normal), link=(9773, 9804))
+    for name, shown in (
+        ("user_case", [step, rel]),
+        ("user_case_details", row.problems),
+    ):
+        widget.table.clearSelection()
+        widget.item_label.setText(
+            "<b>Largest z-score: 6.35</b><br>Track 412, frames 41–42 (synthetic)"
+        )
+        widget.problems_layout.addWidget(
+            widget._problem_row(row, shown, widget._dark_theme(), 1.0)
+        )
         qtbot.wait(50)
         assert box.grab().save(str(folder / f"panel_{name}.png"))

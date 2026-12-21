@@ -152,7 +152,9 @@ def test_track_start_item(scored, qtbot):
     # its icon: the track starting at the node, no candidate parent
     (start,) = widget.icon_labels
     assert (start.problem.kind, start.problem.value_text) == ("start", "none")
-    assert start.toolTip().startswith("Track start in mid-movie: Start of a 6-frame")
+    assert start.toolTip().startswith(
+        "Start: track start in mid-movie: Start of a 6-frame"
+    )
     # Node correct: the start is marked reviewed (qc_start_reviewed), not the
     # node's incoming link (qc_reviewed)
     assert widget.correct_button.text() == "Node correct ✓ — next"

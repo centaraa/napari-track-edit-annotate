@@ -15,9 +15,11 @@ list thresholds:
   (ScoreInfo.direction) as the lists: BAD at or beyond the list threshold, NOTABLE
   within a third of it (e.g. a z-score of 2 for a threshold of 3), NORMAL else.
 - Problem: one picture: its kind (which glyph), severity, whether it is the score
-  that put the item on the list (primary: always shown, outlined), a very short
-  value for under the picture, a tooltip with the full numbers in plain words, and
-  the glyph's inputs (params).
+  that put the item on the list (primary: always shown, outlined), its caption
+  (KIND_CAPTIONS, above the picture), a short value for under the picture (the real
+  quantity with its unit, and its z-score where there is one: "6.2 µm · z 4.9"), a
+  tooltip with the full numbers in plain words (starting with the caption), and the
+  glyph's inputs (params).
 - ProblemContext.link_problems / item_problems: the problems of one link and those
   of the item as a whole (divisions, cascades, a missed division, a track start or
   end, the size of a segment).
@@ -146,7 +148,27 @@ KINDS = (
     START_KIND_ICON,
     END_KIND_ICON,
 )
-#: Short names of the kinds (the tooltips' first words, and tests).
+#: Captions of the kinds: one or two words above each icon, the first words of its
+#: tooltip, and the names in the legend (application_menus.problem_legend).
+KIND_CAPTIONS = {
+    STEP_KIND: "Step",
+    REL_STEP_KIND: "Rel. step",
+    SIZE_KIND: "Size",
+    SWAP_KIND: "Swap",
+    AMBIGUITY_KIND: "Ambiguity",
+    SKIP_KIND: "Skipped",
+    SEGMENT_KIND: "Segment",
+    DIV_SEP_KIND: "Daughters",
+    DIV_SIZE_KIND: "Daughter sizes",
+    CASCADE_KIND: "Cascade",
+    MISSED_KIND: "Missed div.",
+    START_KIND_ICON: "Start",
+    END_KIND_ICON: "End",
+}
+#: Between the real quantity and its z-score in a value text ("6.2 µm · z 4.9"); the
+#: icon puts the two on two lines where one is too narrow.
+VALUE_SEPARATOR = " · "
+#: Full names of the kinds (accessible names, the gallery, tests).
 KIND_LABELS = {
     STEP_KIND: "Step length",
     REL_STEP_KIND: "Relative step",
@@ -199,8 +221,11 @@ class Problem:
         kind: Which glyph (one of KINDS).
         severity: NORMAL, NOTABLE or BAD.
         primary: The score that put the item on the list: always shown, outlined.
-        value_text: A very short value for under the icon (e.g. "×2.8", "z 9.1").
-        tooltip: The full numbers and what they likely mean, in plain words.
+        value_text: A very short value for under the icon: the real quantity with
+            its unit, and its z-score where there is one (e.g. "6.2 µm · z 4.9",
+            "×2.8 · z 9.5", "0.30 d"; see VALUE_SEPARATOR).
+        tooltip: The full numbers and what they likely mean, in plain words,
+            starting with the caption.
         params: The glyph's inputs, as (name, value) pairs (hashable, so that the
             rendered icon can be cached).
     """
@@ -211,6 +236,11 @@ class Problem:
     value_text: str
     tooltip: str
     params: tuple[tuple[str, float], ...] = ()
+
+    @property
+    def caption(self) -> str:
+        """The one or two words above the icon (KIND_CAPTIONS)."""
+        return KIND_CAPTIONS.get(self.kind, self.kind)
 
     @property
     def shown(self) -> bool:
@@ -278,6 +308,17 @@ def _short_times(log2: float) -> str:
     if factor >= 1:
         return f"×{factor:.1f}"
     return f"×{factor:.2f}"
+
+
+def with_z(text: str, z: float) -> str:
+    """A value text with its z-score: "6.2 µm · z 4.9"; only "z 4.9" without a
+    quantity, only the quantity without a z-score."""
+    z = float(z)
+    if math.isnan(z):
+        return text
+    if not text or text == "–":
+        return f"z {_num(z)}"
+    return f"{text}{VALUE_SEPARATOR}z {_num(z)}"
 
 
 def _worst(*levels: int | None) -> int | None:
@@ -523,7 +564,7 @@ class ProblemContext:
                     NOTABLE,
                     False,
                     f"+{n} f",
-                    f"Skipped frames: the link skips {n} frame(s); the nucleus is "
+                    f"Skipped: the link skips {n} frame(s); the nucleus is "
                     "not tracked in between (missing in the segmentation, or a link "
                     "to a nucleus further on).",
                     _params(skip=n),
@@ -546,17 +587,7 @@ class ProblemContext:
             int(self.snapshot.times[self.snapshot.source_rows[k]])
         )
         unit = self.unit
-        if (
-            item.feature == STEP
-            or math.isnan(z)
-            or (
-                item.feature != STEP_Z
-                and (self.level(STEP, step) or 0) > (self.level(STEP_Z, z) or 0)
-            )
-        ):
-            text = f"{_num(step, 1)} {unit}"
-        else:
-            text = f"z {_num(z)}"
+        text = with_z("" if math.isnan(step) else f"{_num(step, 1)} {unit}", z)
         around = (
             f"Steps before and after: {_num(prev)} and {_num(nxt)} {unit}/frame; "
             f"usual on this segment: {_num(reference)} {unit}/frame."
@@ -570,7 +601,7 @@ class ProblemContext:
             else ""
         )
         tooltip = (
-            f"Step length: {_num(step)} {unit}/frame (z {_num(z)}; "
+            f"Step: step length {_num(step)} {unit}/frame (z {_num(z)}; "
             f"{_num(step / d if d else math.nan, 2)} × nucleus diameter). {around}"
             f"{meaning} {_severity_words(level)}"
         )
@@ -605,11 +636,7 @@ class ProblemContext:
             dy, dx = self._plane(np.asarray(drift[index]) / d)
         else:
             dy = dx = math.nan
-        text = (
-            f"z {_num(z)}"
-            if (self.level(REL_STEP_Z, z) or 0) > (self.level(REL_STEP, rel) or 0)
-            else f"{_num(rel, 2)} d/f"
-        )
+        text = with_z("" if math.isnan(rel) else f"{_num(rel, 2)} d/f", z)
         neighbours = (
             f" The nucleus moves {math.hypot(my, mx):.2f}, its neighbours "
             f"{math.hypot(dy, dx):.2f} nucleus diameters per frame (arrows: the "
@@ -623,7 +650,8 @@ class ProblemContext:
             else ""
         )
         tooltip = (
-            f"Relative step: {_num(rel, 2)} nucleus diameters per frame against the "
+            f"Rel. step (relative step): {_num(rel, 2)} nucleus diameters per frame "
+            "(d/f) against the "
             f"local drift (z {_num(z)}).{neighbours}{meaning} {_severity_words(level)}"
         )
         return Problem(
@@ -657,14 +685,14 @@ class ProblemContext:
                 "division."
             )
         tooltip = (
-            f"Size change: {verb} (log2 {_num(ratio, 2)}, z {_num(z)}){meaning}. "
+            f"Size: {verb} (log2 {_num(ratio, 2)}, z {_num(z)}){meaning}. "
             f"{_severity_words(level)}"
         )
         return Problem(
             SIZE_KIND,
             level,
             primary,
-            _short_times(ratio) if not math.isnan(ratio) else "–",
+            with_z("" if math.isnan(ratio) else _short_times(ratio), z) or "–",
             tooltip,
             _params(ratio=ratio),
         )
@@ -692,7 +720,7 @@ class ProblemContext:
             else " The links as they are fit the motion better than swapped."
         )
         tooltip = (
-            f"Swap score {_num(value, 2)}: current links' error over the swapped "
+            f"Swap: score {_num(value, 2)}, the current links' error over the swapped "
             f"links' error.{partner_text}{meaning} {_severity_words(level)}"
         )
         return Problem(
@@ -756,7 +784,8 @@ class ProblemContext:
         else:
             meaning = " No other node nearby."
         tooltip = (
-            f"Link ambiguity {_num(value, 2)}: distance to the linked node over the "
+            f"Ambiguity (link ambiguity): {_num(value, 2)}, the distance to the linked "
+            "node over the "
             f"distance to the nearest other node, after the local drift.{meaning} "
             f"{_severity_words(level)}"
         )
@@ -868,7 +897,7 @@ class ProblemContext:
                 else " — a fragment or debris rather than a nucleus?"
             )
         tooltip = (
-            f"Segment size: the segment's {n_nodes} nucleus/nuclei are "
+            f"Segment (size): the segment's {n_nodes} nucleus/nuclei are "
             f"{_times(value)[1:]}× the usual size of the nuclei in their frames "
             f"(log2 {_num(value, 2)}; grey: the usual size){meaning}. "
             f"{_severity_words(level)}"
@@ -924,8 +953,9 @@ class ProblemContext:
                         sep_level,
                         primary,
                         f"{_num(sep, 2)} d",
-                        f"Daughters' distance: the daughters of {mother_id} are "
-                        f"{_num(sep, 2)} nucleus diameters apart (the mother's disc "
+                        f"Daughters (distance): the daughters of {mother_id} are "
+                        f"{_num(sep, 2)} nucleus diameters (d) apart (the mother's "
+                        "disc "
                         f"is one diameter){meaning} {_severity_words(sep_level)}",
                         _params(sep=sep),
                     )
@@ -968,8 +998,9 @@ class ProblemContext:
             level,
             True,
             f"{_num(cycle, 0)} f",
-            f"Division cascade: {len(item.context_nodes)} divisions only "
-            f"{_num(cycle, 0)} frame(s) apart (listed below {_num(threshold, 0)}). "
+            f"Cascade (division cascade): {len(item.context_nodes)} divisions only "
+            f"{_num(cycle, 0)} frame(s) (f) apart (listed below "
+            f"{_num(threshold, 0)}). "
             f"{item.note[:1].upper()}{item.note[1:]}.",
             _params(cycle=cycle, threshold=threshold),
         )
@@ -995,7 +1026,8 @@ class ProblemContext:
             level,
             True,
             _short_times(ratio),
-            f"Possible missed division: {item.note[:1].upper()}{item.note[1:]}. "
+            f"Missed div. (possible missed division): {item.note[:1].upper()}"
+            f"{item.note[1:]}. "
             "Drawn: the nucleus (grey) shrinks (colour), a track start (dashed) "
             "next to it could be the second daughter.",
             _params(ratio=ratio, distance=distance, dt=dt),
@@ -1040,7 +1072,9 @@ class ProblemContext:
             BAD,
             True,
             text,
-            f"Track {item.kind} in mid-movie: {item.note[:1].upper()}{item.note[1:]}. "
+            f"{KIND_CAPTIONS[kind]}: track {item.kind} in mid-movie: "
+            f"{item.note[:1].upper()}{item.note[1:]}. Value: distance to the nearest "
+            "candidate in nucleus diameters (d). "
             f"Drawn: the track (solid) {'starting' if start else 'ending'} at the "
             f"node, the candidate {role}s (dashed) by frame and distance; filled: "
             f"a candidate that is a track {'end' if start else 'start'} itself.",

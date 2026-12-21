@@ -1,5 +1,7 @@
 """Tests for application_menus.problem_icons: every glyph draws for normal, extreme
-and missing values, in both themes and at HiDPI, and rendered icons are cached.
+and missing values, in both themes and at HiDPI, and rendered icons are cached; the
+caption above and the value (quantity and z-score) under each icon, and the frames
+by severity.
 
 Set NTE_ICON_PNG_DIR to a folder to also save a gallery of every glyph there (to look
 at them; see test_save_gallery)."""
@@ -15,11 +17,17 @@ from qtpy.QtCore import QRectF, Qt
 from qtpy.QtGui import QColor, QImage, QPainter
 
 from napari_track_edit.application_menus.problem_icons import (
+    CAPTION_HEIGHT,
+    FRAME_WIDTH,
     GLYPHS,
     ICON_SIZE,
+    MAX_WIDTH,
+    PRIMARY_FRAME_WIDTH,
     TEXT_HEIGHT,
     TEXT_MARGIN,
     ProblemIcon,
+    frame_pen,
+    icon_layout,
     problem_pixmap,
     style_for,
 )
@@ -30,6 +38,8 @@ from napari_track_edit.proofreading.problems import (
     DIV_SEP_KIND,
     DIV_SIZE_KIND,
     END_KIND_ICON,
+    KIND_CAPTIONS,
+    KIND_LABELS,
     KINDS,
     MISSED_KIND,
     NORMAL,
@@ -120,9 +130,86 @@ def test_pixmap_size_and_hidpi(qapp, dpr):
     problem = Problem(SIZE_KIND, BAD, True, "×2.8", "", (("ratio", 1.46),))
     pixmap = problem_pixmap(problem, dpr=dpr)
     assert pixmap.devicePixelRatio() == pytest.approx(dpr)
+    # caption, picture, one line of value; as narrow as the picture allows
     assert pixmap.width() == round((ICON_SIZE + TEXT_MARGIN) * dpr)
-    assert pixmap.height() == round((ICON_SIZE + TEXT_HEIGHT) * dpr)
+    assert pixmap.height() == round((CAPTION_HEIGHT + ICON_SIZE + TEXT_HEIGHT) * dpr)
     assert not pixmap.toImage().isNull()
+    # without the caption (e.g. where the name is written next to it)
+    bare = problem_pixmap(problem, dpr=dpr, caption=False)
+    assert bare.height() == round((ICON_SIZE + TEXT_HEIGHT) * dpr)
+
+
+def test_value_with_z_on_two_lines(qapp):
+    """The quantity and its z-score go on two lines where one is too wide; a short
+    value stays on one."""
+    layout = icon_layout("Step", "6.2 µm · z 4.9")
+    assert layout.lines == ("6.2 µm", "z 4.9")
+    assert layout.top == CAPTION_HEIGHT and layout.caption == "Step"
+    assert layout.height == CAPTION_HEIGHT + ICON_SIZE + 2 * TEXT_HEIGHT
+    assert layout.width == ICON_SIZE + TEXT_MARGIN
+    assert icon_layout("Size", "×2.8").lines == ("×2.8",)
+    assert icon_layout("Size", "").lines == ()
+    assert icon_layout("", "0.30 d").top == 0
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_every_caption_fits_the_panel(qapp, kind):
+    """Each caption is shown whole, in an icon no wider than MAX_WIDTH, also with
+    the widest values the panel shows (two lines, bold)."""
+    caption = KIND_CAPTIONS[kind]
+    for value in ("", "123.4 µm · z 12.3", "0.92 d/f · z 6.4", "×0.37 · z 3.1"):
+        for primary in (True, False):
+            layout = icon_layout(caption, value, primary=primary, bad=True)
+            assert ICON_SIZE + TEXT_MARGIN <= layout.width <= MAX_WIDTH
+            assert layout.caption == caption  # never cut, also in bold
+        assert all("…" not in line for line in layout.lines), (value, layout)
+
+
+def test_long_values_are_elided(qapp):
+    layout = icon_layout("Swap", "a value far too long for any icon at all")
+    assert layout.width == MAX_WIDTH
+    assert layout.lines[0].endswith("…")
+
+
+def test_frames_follow_the_severity(qapp):
+    """A thick frame for the trigger, a thin one for any notable or bad icon, both
+    in the severity colour (the value's colour); none for a normal icon."""
+    for severity_ in (NORMAL, NOTABLE, BAD):
+        style = style_for(severity_)
+        primary = frame_pen(severity_, True, style)
+        assert primary.widthF() == PRIMARY_FRAME_WIDTH
+        assert primary.color().name() == style.accent.name()
+        thin = frame_pen(severity_, False, style)
+        if severity_ == NORMAL:
+            assert thin is None
+        else:
+            assert thin.widthF() == FRAME_WIDTH < PRIMARY_FRAME_WIDTH
+            assert thin.color().name() == style.accent.name()
+
+
+def _frame_colour(problem: Problem, dark: bool = True) -> QColor:
+    """The most opaque colour drawn on the left edge of the icon's tile, half way
+    down."""
+    image = problem_pixmap(problem, dpr=1.0, dark=dark).toImage()
+    layout = icon_layout(problem.caption, problem.value_text)
+    left = (layout.width - ICON_SIZE) // 2
+    y = layout.top + ICON_SIZE // 2
+    return max(
+        (image.pixelColor(x, y) for x in range(left, left + 3)),
+        key=lambda c: c.alpha(),
+    )
+
+
+def test_red_value_has_a_red_frame(qapp):
+    """The user's case: a red step that did not put the item on the list (no
+    outline before) now has a red frame like its red value."""
+    params = (("ratio", 1.46),)
+    for primary in (True, False):
+        colour = _frame_colour(Problem(SIZE_KIND, BAD, primary, "×2.8", "", params))
+        assert colour.alpha() > 100
+        assert colour.red() > 2 * colour.green()  # red (#ff5c5c), not grey
+    normal = _frame_colour(Problem(SIZE_KIND, NORMAL, False, "×1.0", "", params))
+    assert normal.alpha() < 60  # only the faint tile, no frame
 
 
 def test_pixmaps_are_cached_by_rounded_values(qapp):
@@ -151,11 +238,11 @@ def test_severity_colours_differ_per_theme(qapp):
 
 
 def test_problem_icon_label(qtbot):
-    problem = Problem(SWAP_KIND, BAD, True, "1.80", "Swap score 1.80: ...", ())
+    problem = Problem(SWAP_KIND, BAD, True, "1.80", "Swap: score 1.80, ...", ())
     icon = ProblemIcon(problem, problem_pixmap(problem))
     qtbot.addWidget(icon)
     assert icon.problem is problem
-    assert icon.toolTip() == "Swap score 1.80: ..."
+    assert icon.toolTip() == "Swap: score 1.80, ..."
     assert icon.accessibleName() == "Swap"
     assert not icon.pixmap().isNull()
 
@@ -163,19 +250,22 @@ def test_problem_icon_label(qtbot):
 #: A gallery row per kind: normal, notable and bad examples (params, value text).
 GALLERY = {
     STEP_KIND: [
-        ({"py": 0.2, "px": -2, "ty": -0.1, "tx": 2.2, "ny": 0.1, "nx": 4.1}, "2.2 µm"),
-        ({"py": 0, "px": -2, "ty": 2, "tx": 6, "ny": 2, "nx": 8}, "z 2.4"),
-        ({"py": 0, "px": -2, "ty": -8, "tx": 41, "ny": 0, "nx": 2}, "z 9.1"),
+        (
+            {"py": 0.2, "px": -2, "ty": -0.1, "tx": 2.2, "ny": 0.1, "nx": 4.1},
+            "2.2 µm · z 0.3",
+        ),
+        ({"py": 0, "px": -2, "ty": 2, "tx": 6, "ny": 2, "nx": 8}, "6.3 µm · z 2.4"),
+        ({"py": 0, "px": -2, "ty": -8, "tx": 41, "ny": 0, "nx": 2}, "41.8 µm · z 9.1"),
     ],
     REL_STEP_KIND: [
-        ({"my": 0.02, "mx": 0.2, "dy": 0.0, "dx": 0.18}, "0.03 d/f"),
-        ({"my": -0.3, "mx": 0.3, "dy": 0.0, "dx": 0.2}, "0.32 d/f"),
-        ({"my": 0.5, "mx": 0.9, "dy": 0.0, "dx": 0.18}, "0.82 d/f"),
+        ({"my": 0.02, "mx": 0.2, "dy": 0.0, "dx": 0.18}, "0.03 d/f · z 0.2"),
+        ({"my": -0.3, "mx": 0.3, "dy": 0.0, "dx": 0.2}, "0.32 d/f · z 2.2"),
+        ({"my": 0.5, "mx": 0.9, "dy": 0.0, "dx": 0.18}, "0.82 d/f · z 6.4"),
     ],
     SIZE_KIND: [
-        ({"ratio": 0.05}, "×1.0"),
-        ({"ratio": -0.45}, "×0.73"),
-        ({"ratio": 1.46}, "×2.8"),
+        ({"ratio": 0.05}, "×1.0 · z 0.3"),
+        ({"ratio": -0.45}, "×0.73 · z 2.1"),
+        ({"ratio": 1.46}, "×2.8 · z 9.5"),
     ],
     SWAP_KIND: [
         ({"value": 0.3, "a1": 0.05, "b1": 1.0}, "0.30"),
@@ -230,33 +320,33 @@ GALLERY = {
 
 
 def gallery_image(dark: bool, dpr: float = 2.0) -> QImage:
-    """Every glyph as normal, notable and bad (outlined), one row per kind."""
-    cell_w, cell_h = ICON_SIZE + TEXT_MARGIN + 4, ICON_SIZE + TEXT_HEIGHT + 6
+    """Every glyph as normal, notable (thin frame), bad (thin frame) and bad as the
+    trigger (thick frame), one row per kind."""
+    cell_w = MAX_WIDTH + 4
+    cell_h = CAPTION_HEIGHT + ICON_SIZE + 2 * TEXT_HEIGHT + 6
     label_w = 150
-    width, height = label_w + 3 * cell_w, len(GALLERY) * cell_h + 4
+    columns = ((NORMAL, False), (NOTABLE, False), (BAD, False), (BAD, True))
+    width, height = label_w + len(columns) * cell_w, len(GALLERY) * cell_h + 4
     image = QImage(round(width * dpr), round(height * dpr), QImage.Format_ARGB32)
     image.setDevicePixelRatio(dpr)
     image.fill(QColor("#262930" if dark else "#efefef"))
     painter = QPainter(image)
     painter.setPen(QColor("#e8e8e8" if dark else "#202020"))
-    from napari_track_edit.proofreading.problems import KIND_LABELS
-
     for row, (kind, examples) in enumerate(GALLERY.items()):
         y = 4 + row * cell_h
         painter.drawText(
-            QRectF(4, y, label_w - 8, ICON_SIZE), Qt.AlignVCenter, KIND_LABELS[kind]
+            QRectF(4, y + CAPTION_HEIGHT, label_w - 8, ICON_SIZE),
+            Qt.AlignVCenter,
+            KIND_LABELS[kind],
         )
-        for col, ((params, text), level) in enumerate(
-            zip(examples, (NORMAL, NOTABLE, BAD), strict=True)
-        ):
+        for col, (level, primary) in enumerate(columns):
+            params, text = examples[min(level, 2)]
             problem = Problem(
-                kind, level, level == BAD, text, "", tuple(sorted(params.items()))
+                kind, level, primary, text, "", tuple(sorted(params.items()))
             )
-            painter.drawPixmap(
-                int(label_w + col * cell_w),
-                int(y),
-                problem_pixmap(problem, dpr=dpr, dark=dark),
-            )
+            pixmap = problem_pixmap(problem, dpr=dpr, dark=dark)
+            x = label_w + col * cell_w + (cell_w - pixmap.width() / dpr) / 2
+            painter.drawPixmap(int(x), int(y), pixmap)
     painter.end()
     return image
 

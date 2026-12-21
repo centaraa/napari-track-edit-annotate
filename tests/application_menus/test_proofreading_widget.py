@@ -839,7 +839,8 @@ def test_panel_shows_item_and_link_values(after_run):
     assert [row.link for row in widget.problem_rows] == [STEP_LINK]
     (step,) = [i.problem for i in widget.icon_labels if i.problem.primary]
     assert step.kind == "step"
-    assert step.value_text == f"z {STEP_Z_STEP:.1f}"
+    # the real step with its unit, then its z-score
+    assert step.value_text == f"31.0 µm · z {STEP_Z_STEP:.1f}"
     assert step.param("step") == pytest.approx(31.0)
     for button in (
         widget.previous_button,
@@ -878,7 +879,7 @@ def test_panel_shows_size_change(make_napari_viewer, qtbot):
     assert not [i for i in widget.icon_labels if i.problem.kind == "size"]
     widget.details.setChecked(True)
     (size,) = [i.problem for i in widget.icon_labels if i.problem.kind == "size"]
-    assert (size.value_text, size.severity) == ("×1.0", 0)
+    assert (size.value_text, size.severity) == ("×1.0 · z 0.0", 0)
 
 
 def test_panel_without_selection_counts_open_items(after_run):
