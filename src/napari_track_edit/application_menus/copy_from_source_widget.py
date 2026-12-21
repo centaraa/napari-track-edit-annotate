@@ -32,6 +32,9 @@ from napari_track_edit.application_menus.layer_dropdown import LayerDropdown
 from napari_track_edit.data_views.views.layers.click_utils import wait_for_release
 from napari_track_edit.data_views.views.layers.track_labels import TrackLabels
 from napari_track_edit.data_views.views.layers.track_points import TrackPoints
+from napari_track_edit.data_views.views_coordinator.force_report import (
+    ADDING_A_CELL_DELETES_DIVISION_LINKS,
+)
 from napari_track_edit.data_views.views_coordinator.tracks_viewer import TracksViewer
 from napari_track_edit.data_views.views_coordinator.user_dialogs import (
     confirm_force_operation,
@@ -491,24 +494,20 @@ class CopyFromSourceWidget(QWidget):
         # Suppress view-centering during the add (see _add_segmentation_node).
         with self.tracks_viewer.center_node.blocked():
             try:
-                UserAddNode(
-                    tracks,
-                    node=node_id,
-                    attributes=attributes,
-                    force=self.tracks_viewer.force,
-                )
+                # Never force right away, even in force mode: a forced edit is
+                # reported (see TracksViewer.force_edit).
+                UserAddNode(tracks, node=node_id, attributes=attributes)
             except InvalidActionError as e:
                 if e.forceable:
-                    force, always_force = confirm_force_operation(message=str(e))
-                    self.tracks_viewer.force = always_force
-                    if force:
-                        node_id = tracks._get_new_node_ids(1)[0]
-                        UserAddNode(
-                            tracks,
-                            node=node_id,
-                            attributes=attributes,
-                            force=True,
-                        )
+                    node_id = tracks._get_new_node_ids(1)[0]
+                    self.tracks_viewer.force_edit(
+                        str(e),
+                        confirm_force_operation,
+                        ADDING_A_CELL_DELETES_DIVISION_LINKS,
+                        lambda: UserAddNode(
+                            tracks, node=node_id, attributes=attributes, force=True
+                        ),
+                    )
                 else:
                     show_info(str(e))
 
@@ -763,13 +762,19 @@ class CopyFromSourceWidget(QWidget):
             )
 
         try:
-            return [apply(self.tracks_viewer.force)]
+            # Never force right away, even in force mode: a forced edit is reported
+            # (see TracksViewer.force_edit).
+            return [apply(False)]
         except InvalidActionError as e:
             if e.forceable:
-                force, always_force = confirm_force_operation(message=str(e))
-                self.tracks_viewer.force = always_force
-                if force:
-                    return [apply(True)]
+                action = self.tracks_viewer.force_edit(
+                    str(e),
+                    confirm_force_operation,
+                    ADDING_A_CELL_DELETES_DIVISION_LINKS,
+                    lambda: apply(True),
+                )
+                if action is not None:
+                    return [action]
             else:
                 show_info(str(e))
         return None
@@ -803,7 +808,6 @@ class CopyFromSourceWidget(QWidget):
                 new_value=0,
                 updated_pixels=[((t_array, *leftover), node)],
                 current_track_id=track_id,
-                force=self.tracks_viewer.force,
                 _top_level=False,
             )
         ]

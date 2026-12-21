@@ -26,6 +26,9 @@ from napari_track_edit.data_views.views.layers.click_utils import (
     get_click_value,
 )
 from napari_track_edit.data_views.views.layers.contour_labels import ContourLabels
+from napari_track_edit.data_views.views_coordinator.force_report import (
+    ADDING_A_CELL_DELETES_DIVISION_LINKS,
+)
 from napari_track_edit.data_views.views_coordinator.user_dialogs import (
     confirm_force_operation,
     explain_add_node_conflict,
@@ -62,6 +65,16 @@ def _safe_selection_as_minimum_dtype(self, dtype):
 _cmap_mod.DirectLabelColormap._selection_as_minimum_dtype = (
     _safe_selection_as_minimum_dtype
 )
+
+
+_STALE_PAINT = (
+    "The segmentation changed before the paint could be forced, so it was not "
+    "applied. Paint again to retry."
+)
+
+
+class _StalePaintError(Exception):
+    """A rejected paint that no longer applies, see _RejectedPaint.still_applies."""
 
 
 def _as_int32(seg):
@@ -510,15 +523,31 @@ class TrackLabels(ContourLabels):
 
             with self.events.selected_label.blocker():
                 try:
+                    # Never force right away, even in force mode: a forced edit is
+                    # reported (see TracksViewer.force_edit).
                     UserUpdateSegmentation(
                         tracks=self.tracks_viewer.tracks,
                         new_value=target_value,
                         updated_pixels=updated_pixels,
                         current_track_id=self.tracks_viewer.selected_track,
-                        force=self.tracks_viewer.force,
                     )  # paint with the updated self.selected_label, not with the value from the
                     # event, to ensure it is a valid label.
                 except InvalidActionError as e:
+                    if e.forceable and self.tracks_viewer.forces_without_asking(
+                        ADDING_A_CELL_DELETES_DIVISION_LINKS
+                    ):
+                        # No question, so it is safe inside the drag: force the stroke
+                        # that is still in the layer, as one undoable action.
+                        if not self._force_paint(
+                            self.tracks_viewer.tracks,
+                            target_value,
+                            updated_pixels,
+                            self.tracks_viewer.selected_track,
+                            message=str(e),
+                        ):
+                            super().undo()  # not forced after all: drop the stroke
+                            self._refresh()
+                        return
                     # funtracks checks before it changes anything, so the tracks are
                     # untouched: drop the stroke from the layer (no history entry is
                     # left behind) and show the segmentation as it is.
@@ -560,37 +589,69 @@ class TrackLabels(ContourLabels):
         as one action, so a single undo reverts it.
         """
 
-        stale = (
-            "The segmentation changed before the paint could be forced, so it was "
-            "not applied. Paint again to retry."
-        )
         if not rejected.still_applies(self.tracks_viewer.tracks):
-            show_warning(stale)
-            return
-
-        force, always_force = confirm_force_operation(message=rejected.message)
-        self.tracks_viewer.force = always_force
-        if not force:
-            return
-        # the dialog is modal, but timers may still have edited the tracks
-        if not rejected.still_applies(self.tracks_viewer.tracks):
-            show_warning(stale)
+            show_warning(_STALE_PAINT)
             return
 
         with (
             self.tracks_viewer.viewer_interaction(),
             self.events.selected_label.blocker(),
         ):
-            try:
-                UserUpdateSegmentation(
-                    tracks=rejected.tracks,
-                    new_value=rejected.target_value,
-                    updated_pixels=rejected.updated_pixels,
-                    current_track_id=rejected.track_id,
-                    force=True,
-                )
-            except InvalidActionError as e:
-                show_warning(f"Could not force the paint: {e}")
+            self._force_paint(
+                rejected.tracks,
+                rejected.target_value,
+                rejected.updated_pixels,
+                rejected.track_id,
+                message=rejected.message,
+                # the dialog is modal, but timers may still have edited the tracks
+                still_applies=lambda: rejected.still_applies(self.tracks_viewer.tracks),
+            )
+
+    def _force_paint(
+        self,
+        tracks: Tracks,
+        target_value: int,
+        updated_pixels: list,
+        track_id: int | None,
+        message: str,
+        still_applies=None,
+    ) -> bool:
+        """Force a paint that funtracks rejected, if the user wants that (see
+        TracksViewer.force_edit, which also reports it), as one undoable action.
+
+        Args:
+            still_applies: Checked after the question, if one is asked: returns
+                whether the stored paint still applies to the tracks.
+
+        Returns:
+            bool: whether the paint was forced.
+        """
+
+        def apply():
+            if still_applies is not None and not still_applies():
+                raise _StalePaintError(_STALE_PAINT)
+            return UserUpdateSegmentation(
+                tracks=tracks,
+                new_value=target_value,
+                updated_pixels=updated_pixels,
+                current_track_id=track_id,
+                force=True,
+            )
+
+        try:
+            action = self.tracks_viewer.force_edit(
+                message,
+                confirm_force_operation,
+                ADDING_A_CELL_DELETES_DIVISION_LINKS,
+                apply,
+            )
+        except _StalePaintError as e:
+            show_warning(str(e))
+            return False
+        except InvalidActionError as e:
+            show_warning(f"Could not force the paint: {e}")
+            return False
+        return action is not None
 
     def _refresh(self):
         """Refresh the data in the labels layer"""

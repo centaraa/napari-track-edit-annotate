@@ -908,3 +908,57 @@ class TestMultiChannelSource:
         # a spot the tracks do not occupy reads as background
         event = _RightClickEvent(position=(0, 0, 51.5, 11.5))
         assert widget._clicked_track_label(event) == 0
+
+
+@pytest.mark.parametrize("ask", [True, False], ids=["asked", "force-mode"])
+def test_forced_copy_is_reported(labels_app, monkeypatch, ask):
+    """A copy into track 2 at t=0 conflicts with the division of node 1 (track 2 starts
+    at t=1 as its daughter). Forcing it, asked or in force mode, is reported; unasked
+    it is a warning, since it deleted a division link."""
+
+    from napari_track_edit.application_menus import copy_from_source_widget as module
+    from napari_track_edit.data_views.views_coordinator import (
+        tracks_viewer as tv_module,
+    )
+
+    _viewer, widget, _source = labels_app
+    tracks_viewer = widget.tracks_viewer
+    tracks = tracks_viewer.tracks
+    shown = {"info": [], "warning": []}
+    monkeypatch.setattr(tv_module, "show_info", shown["info"].append)
+    monkeypatch.setattr(tv_module, "show_warning", shown["warning"].append)
+    questions = []
+
+    def confirm(message):
+        questions.append(message)
+        return True, False
+
+    monkeypatch.setattr(module, "confirm_force_operation", confirm)
+    if not ask:
+        tracks_viewer.set_force(True, division_links=True)
+        shown["info"].clear()
+    widget.source_layer_dropdown.setCurrentText("src")
+    widget.chain_btn.setChecked(True)
+    tracks_viewer.selected_track = 2
+    target = widget._get_target_layer()
+
+    _right_click(widget, target, _RightClickEvent(position=(0, 51.5, 11.5)))
+
+    new_node = int(_frame(tracks)[51, 11])
+    assert new_node != 0
+    assert tracks.graph_solution.has_edge(new_node, 2)
+    assert not tracks.graph_solution.has_edge(1, 2)
+    assert len(questions) == (1 if ask else 0)
+    report = (
+        "Forced: deleted the division link 1 → 2 (cell 1 no longer divides; cell 2 now "
+        f"follows cell {new_node}; track 2 now starts at cell {new_node} in frame 0). "
+        "Press Z (Undo) to undo it."
+    )
+    assert tracks_viewer.last_forced_edit.text == report
+    if ask:
+        assert shown == {"info": [report], "warning": []}
+    else:
+        assert shown["info"] == []
+        assert shown["warning"] == [
+            f"{report} Forced without asking: 'Stop forcing' in the Editing widget."
+        ]

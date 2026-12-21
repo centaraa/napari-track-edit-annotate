@@ -137,6 +137,14 @@ def explain_add_node_conflict(
     return f"{text}\n\n{hint}\n\n(funtracks: {original})"
 
 
+#: what "Yes, always" in the force question means
+FORCE_ALWAYS_TEXT = (
+    "'Yes, always' forces such edits without asking until you click 'Stop forcing' "
+    "in the Editing widget or restart napari. Every forced edit is reported, and Z "
+    "(Undo) undoes it."
+)
+
+
 def confirm_force_operation(message: str) -> tuple[bool, bool]:
     """
     Ask the user if they want to force the operation by breaking conflicting edges.
@@ -144,7 +152,8 @@ def confirm_force_operation(message: str) -> tuple[bool, bool]:
     Returns:
         (force_now, set_always)
         - force_now: True if user selected 'Yes' or 'Yes, always'
-        - set_always: True if user selected 'Yes, always'
+        - set_always: True if user selected 'Yes, always'. The caller switches force
+          mode on with TracksViewer.set_force (see TracksViewer.decide_force).
     """
 
     msg = QMessageBox()
@@ -153,10 +162,12 @@ def confirm_force_operation(message: str) -> tuple[bool, bool]:
 
     message += "\n\nDo you want to force this operation by breaking conflicting edges?"
     msg.setText(message)
+    msg.setInformativeText(FORCE_ALWAYS_TEXT)
     msg.setIconPixmap(QIcon.fromTheme("dialog-question").pixmap(64, 64))
 
     yes_button = msg.addButton("Yes", QMessageBox.YesRole)
     always_button = msg.addButton("Yes, always", QMessageBox.AcceptRole)
+    always_button.setToolTip(FORCE_ALWAYS_TEXT)
     msg.addButton("No", QMessageBox.NoRole)
 
     msg.setDefaultButton(yes_button)

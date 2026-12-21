@@ -18,6 +18,7 @@ from superqt.fonticon import icon as qticon
 from napari_track_edit.application_menus.copy_from_source_widget import (
     CopyFromSourceWidget,
 )
+from napari_track_edit.application_menus.force_mode_bar import ForceModeBar
 from napari_track_edit.data_views.views_coordinator.tracks_viewer import TracksViewer
 
 if TYPE_CHECKING:
@@ -322,8 +323,12 @@ class EditingSelectionWidget(QWidget):
         self.tabs.addTab(edit_select_widget, "Edit && Select")
         self.tabs.addTab(self.copy_from_source_widget, "Copy from source")
 
+        # above the tabs, so that forcing without asking is in view on both of them
+        self.force_bar = ForceModeBar(self.tracks_viewer)
+
         main_layout = QVBoxLayout()
+        main_layout.addWidget(self.force_bar)
         main_layout.addWidget(self.tabs)
         main_layout.setContentsMargins(0, 0, 0, 0)
         self.setLayout(main_layout)
-        self.setMaximumHeight(650)
+        self.setMaximumHeight(780)
