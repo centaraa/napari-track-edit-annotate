@@ -474,6 +474,34 @@ class TestTracksListLoadGeff:
         assert isinstance(emitted[0][0], Tracks)
         assert emitted[0][1] == geff_path
 
+    def test_load_internal_tracks_from_folder_holding_geff(
+        self, tracks_list, solution_tracks_2d, tmp_path, monkeypatch
+    ):
+        """A plain folder holding one geff loads it, and reports the geff
+        itself as the source so listeners find data stored inside it."""
+        geff_path = tmp_path / "saved_tracks.geff"
+        write_to_geff(solution_tracks_2d, geff_path)
+        monkeypatch.setattr(_GET_EXISTING_DIRECTORY, lambda *a, **k: str(tmp_path))
+
+        tracks, _, path = tracks_list.load_internal_tracks()
+
+        assert isinstance(tracks, Tracks)
+        assert path == geff_path
+
+    def test_load_internal_tracks_multiple_geffs_warns(
+        self, tracks_list, solution_tracks_2d, tmp_path, monkeypatch
+    ):
+        write_to_geff(solution_tracks_2d, tmp_path / "a.geff")
+        write_to_geff(solution_tracks_2d, tmp_path / "b.geff")
+        monkeypatch.setattr(_GET_EXISTING_DIRECTORY, lambda *a, **k: str(tmp_path))
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            result = tracks_list.load_internal_tracks()
+
+        assert result is None
+        assert any("Multiple GEFF groups" in str(w.message) for w in caught)
+
     def test_load_internal_tracks_bad_path_warns(
         self, tracks_list, tmp_path, monkeypatch
     ):
@@ -641,14 +669,14 @@ class TestTracksListExport:
             tracks_list.show_export_dialog(item)
             mock_export.assert_called_once()
 
-    def test_show_export_dialog_emits_request_colormap(
+    def test_show_export_dialog_emits_request_node_colormap(
         self, tracks_list, solution_tracks_2d
     ):
         tracks_list.add_tracks(solution_tracks_2d, "run1", select=False)
         item = tracks_list.tracks_list.item(0)
 
         emitted = []
-        tracks_list.request_colormap.connect(lambda: emitted.append(True))
+        tracks_list.request_node_colormap.connect(lambda: emitted.append(True))
 
         with patch(
             "napari_track_edit.data_views.views_coordinator.tracks_list.ExportDialog.show_export_dialog"
