@@ -28,6 +28,25 @@ number of parents or children differs from when it was listed; "node deleted" wh
 the node is gone. "Node correct" marks the start (qc_start_reviewed), the end
 (qc_end_reviewed) or the node (qc_node_reviewed) reviewed, never the incoming link.
 
+An item of a division list ("Suspicious divisions", "Daughters too close",
+"Daughter sizes vs mother", "Short division cascades") is also "reviewed" when all
+its divisions are confirmed as a whole (qc_division_reviewed on the mother, and every
+current daughter still qc_reviewed); "Links correct" on such an item sets the
+mother's flag too (see review.DIVISION_LISTS).
+
+"Mark the selected nodes" sets the same flags on nodes selected in any view (the
+napari layers, the Lineage View, the Table), each only on the nodes it applies to
+(proofreading.marks): "Incoming link reviewed" (qc_reviewed), "Biologically
+interesting" (qc_interesting), "Start reviewed" (nodes without a parent), "End
+reviewed" (nodes without children), "Node reviewed" (any node: its segmentation
+and size are right) and "Division reviewed" (a dividing node, or a daughter: its
+mother's division; the mother gets qc_division_reviewed and every daughter
+qc_reviewed; it counts while all current daughters stay reviewed). Each toggles: when
+all its nodes are marked already it unmarks them. The four node-level buttons are
+greyed out, with the reason in their tooltip, while they apply to none of the
+selected nodes ("Node reviewed" only when nothing is selected) (checked shortly after each change of the selection or the tracks,
+for the selected nodes and their neighbours only).
+
 Only the frames to proofread are listed (set in the Proofreading settings tab, shown
 here; see review.review_items for which items count as inside).
 """
@@ -46,6 +65,7 @@ from qtpy.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
+    QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
@@ -76,6 +96,21 @@ from napari_track_edit.proofreading.divisions import (
     SKIP,
 )
 from napari_track_edit.proofreading.lifecycle import still_open
+from napari_track_edit.proofreading.marks import (
+    DIVISION,
+    END,
+    KINDS,
+    NODE,
+    START,
+    MarkPlan,
+    apply_marks,
+    confirmed_divisions,
+    is_marked,
+    mark_text,
+    nothing_text,
+    plan_all,
+    plan_marks,
+)
 from napari_track_edit.proofreading.problems import ProblemContext, ProblemRow
 from napari_track_edit.proofreading.review import (
     END_KIND,
@@ -95,6 +130,7 @@ from napari_track_edit.proofreading.scores import (
     TRACK_SIZE,
 )
 from napari_track_edit.proofreading.storage import (
+    DIVISION_REVIEWED,
     INTERESTING,
     REVIEWED,
     current_links,
@@ -138,6 +174,72 @@ MARK_NAMES = {
     REVIEWED: "reviewed (qc_reviewed)",
     INTERESTING: "biologically interesting (qc_interesting)",
 }
+
+#: The node-level mark buttons: label and tooltip per kind (proofreading.marks).
+MARK_BUTTONS: dict[str, tuple[str, str]] = {
+    START: (
+        "Start reviewed",
+        (
+            "Confirm the selected track starts (nodes without a parent) as real starts "
+            "(qc_start_reviewed), as 'Node correct' does for a start of 'Track starts "
+            "and ends'; or unmark them if all are marked already. Selected nodes with a "
+            "parent are skipped."
+        ),
+    ),
+    END: (
+        "End reviewed",
+        (
+            "Confirm the selected track ends (nodes without children) as real ends "
+            "(qc_end_reviewed), as 'Node correct' does for an end of 'Track starts and "
+            "ends'; or unmark them if all are marked already. Selected nodes with "
+            "children are skipped."
+        ),
+    ),
+    NODE: (
+        "Node reviewed",
+        (
+            "Confirm the selected nodes themselves: their segmentation and size are "
+            "right (qc_node_reviewed), whatever their links; or unmark them if all are "
+            "marked already. 'Node correct' sets it for a 'Segment size' item of one "
+            "node, and the comparison counts these nodes as not resegmented, split or "
+            "merged (a reliable negative)."
+        ),
+    ),
+    DIVISION: (
+        "Division reviewed",
+        (
+            "Confirm the selected divisions as a whole (the mother and all its "
+            "daughters, also their number): select the dividing node or a daughter (a "
+            "daughter that divides itself stands for its own division). Sets "
+            "qc_division_reviewed on the mother and qc_reviewed on every daughter (the "
+            "mother→daughter links), so the division lists and the link lists count it "
+            "as reviewed and the comparison and tuning as a reliable negative. The "
+            "mark counts only while every current daughter has qc_reviewed: a daughter "
+            "added or relinked later opens the division again. If all selected "
+            "divisions are marked already, unmarks both, also a daughter's qc_reviewed "
+            "set before on its own."
+        ),
+    ),
+}
+
+#: Why a node-level mark button is greyed out, per kind: none of the selected nodes
+#: is one of these.
+MARK_TARGETS = {
+    START: "a track start (a node without a parent)",
+    END: "a track end (a node without children)",
+    NODE: "a node",  # never: it applies to every selected node
+    DIVISION: "a dividing node or a daughter",
+}
+
+#: Selections larger than this are not checked when they change (the buttons stay
+#: enabled; pressing one checks which nodes it applies to).
+MARK_CHECK_LIMIT = 1000
+
+NO_TRACKS_TIP = "Load tracks first."
+NOTHING_SELECTED_TIP = (
+    "Select nodes first: click them in the napari layers, the Lineage View or the "
+    "Table."
+)
 
 #: The panel's text when nothing is listed.
 NOTHING_LISTED = (
@@ -293,6 +395,9 @@ class ProofreadingWidget(QWidget):
         layout.addWidget(self._make_scoring())
         layout.addWidget(self._make_current())
         layout.addWidget(self._make_list())
+        # the mark buttons follow the selection and the tracks (after a change
+        # settles: once per burst, see _schedule_mark_update)
+        self._marks_pending = False
         layout.addWidget(self._make_selection_box())
         self.setLayout(layout)
 
@@ -306,7 +411,10 @@ class ProofreadingWidget(QWidget):
         session.settings_changed.connect(self._update_tooltips)
         session.frame_window_changed.connect(self._on_frame_window_changed)
         session.defaults_applied.connect(self._on_defaults_applied)
+        # (also checks the mark buttons: one psygnal connection per signal)
         self.tracks_viewer.tracks_updated.connect(self._on_tracks_updated)
+        self.tracks_viewer.node_selection_updated.connect(self._schedule_mark_update)
+        self.update_mark_buttons()
         # a tab opened again shows the session's state
         self._on_running_changed(session.running)
         self._update_window_label()
@@ -508,7 +616,9 @@ class ProofreadingWidget(QWidget):
 
     def _make_selection_box(self) -> QWidget:
         box = QGroupBox("Mark the selected nodes")
-        row = QHBoxLayout()
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(4)
+        grid.setVerticalSpacing(2)
         self.reviewed_button = QPushButton("Incoming link reviewed")
         self.reviewed_button.setToolTip(
             "Mark the incoming links of the selected nodes as reviewed (qc_reviewed), "
@@ -523,9 +633,22 @@ class ProofreadingWidget(QWidget):
         self.interesting_button.clicked.connect(
             lambda: self.toggle_selection(INTERESTING)
         )
-        row.addWidget(self.reviewed_button)
-        row.addWidget(self.interesting_button)
-        box.setLayout(row)
+        grid.addWidget(self.reviewed_button, 0, 0)
+        grid.addWidget(self.interesting_button, 0, 1)
+        #: The node-level mark buttons, per kind (START, END, NODE, DIVISION).
+        self.mark_buttons: dict[str, QPushButton] = {}
+        for i, kind in enumerate(KINDS):
+            label, tooltip = MARK_BUTTONS[kind]
+            button = QPushButton(label)
+            button.setToolTip(tooltip)
+            button.clicked.connect(lambda _=False, k=kind: self.mark_selection(k))
+            self.mark_buttons[kind] = button
+            grid.addWidget(button, 1 + i // 2, i % 2)
+        self.start_reviewed_button = self.mark_buttons[START]
+        self.end_reviewed_button = self.mark_buttons[END]
+        self.node_reviewed_button = self.mark_buttons[NODE]
+        self.division_reviewed_button = self.mark_buttons[DIVISION]
+        box.setLayout(grid)
         return box
 
     # ---------------------------------------------------------------- session
@@ -713,7 +836,10 @@ class ProofreadingWidget(QWidget):
         "node deleted" when its node is gone, "linked" when its start got a parent
         or its end a child (lifecycle.still_open), "link changed" for a segment of
         one node whose degrees changed since it was listed, "reviewed" when its
-        start, end or node is (ReviewItem.review_key).
+        start, end or node is (ReviewItem.review_key). An item of a division list
+        is "reviewed" also when all its divisions are confirmed: the mother has
+        qc_division_reviewed and every current daughter qc_reviewed
+        (ReviewItem.divisions, marks.confirmed_divisions).
         """
         self._status_pending = False
         tracks = self.session.run_tracks
@@ -745,6 +871,18 @@ class ProofreadingWidget(QWidget):
                 zip(nodes, node_values(tracks, nodes, key), strict=True)
             )
         divided = self._divided_sources(items, current)
+        # the mothers of the division-list items whose links all exist: an item
+        # is reviewed when all its divisions are confirmed (the mother's flag and
+        # every current daughter reviewed, see marks.confirmed_divisions)
+        mothers = sorted(
+            {
+                d
+                for item in items
+                if item.divisions and all(exists[link] for link in item.links)
+                for d in item.divisions
+            }
+        )
+        confirmed = confirmed_divisions(tracks, mothers, current) if mothers else {}
         result = []
         for item in items:
             marks = reviewed[item.review_key]
@@ -760,7 +898,9 @@ class ProofreadingWidget(QWidget):
                 result.append(CHANGED_STATUS)
             elif item.feature == MISSED_DIVISION and item.links[0][0] in divided:
                 result.append(DIVISION_ADDED_STATUS)
-            elif all(marks.get(t) for t in item.targets):
+            elif all(marks.get(t) for t in item.targets) or (
+                item.divisions and all(confirmed.get(d) for d in item.divisions)
+            ):
                 result.append(REVIEWED_STATUS)
             else:
                 result.append("")
@@ -916,18 +1056,25 @@ class ProofreadingWidget(QWidget):
 
     def links_correct_and_next(self) -> None:
         """Mark the selected item's links (or, for a node-level item, its start, end
-        or node) as reviewed and go to the next item."""
+        or node) as reviewed and go to the next item. For an item of a division
+        list, its divisions are confirmed as a whole too (qc_division_reviewed on
+        the mothers)."""
         row = self._selected_row()
         tracks = self.session.run_tracks
         if row is not None and tracks is not None:
             item = self.model.items[row]
             key = item.review_key
             added = ensure_features(tracks)
-            written = set_nodes(tracks, item.review_nodes, key, True)
+            written = {key: set_nodes(tracks, item.review_nodes, key, True)}
+            if item.divisions:
+                written[DIVISION_REVIEWED] = set_nodes(
+                    tracks, item.divisions, DIVISION_REVIEWED, True
+                )
             if added:
                 self.session.refresh_tables()
             else:
-                self.session.patch_views(written, {key: True})
+                for written_key, nodes in written.items():
+                    self.session.patch_views(nodes, {written_key: True})
             self.refresh_status()
         self.go_to_next(forward=True)
 
@@ -1207,9 +1354,115 @@ class ProofreadingWidget(QWidget):
             f"{MARK_NAMES.get(key, key)}."
         )
 
+    def mark_selection(self, kind: str) -> None:
+        """A node-level mark (START, END, NODE or DIVISION, see proofreading.marks)
+        on the selected nodes it applies to, or cleared if all of them have it; the
+        status line says what was marked and what was skipped."""
+        tracks = self.tracks_viewer.tracks
+        if tracks is None:
+            self.status.setText("Load tracks first.")
+            return
+        selected = self.tracks_viewer.selected_nodes.as_list
+        if not selected:
+            self.status.setText("Select nodes first.")
+            return
+        plan = plan_marks(tracks, selected, kind)
+        if not plan:
+            self.status.setText(nothing_text(plan))
+            self.update_mark_buttons()
+            return
+        added = ensure_features(tracks)
+        value = not is_marked(tracks, plan)
+        written = apply_marks(tracks, plan, value)
+        if added:
+            self.session.refresh_tables()
+        else:
+            for key, nodes in written.items():
+                self.session.patch_views(nodes, {key: value})
+        self.refresh_status()
+        self.status.setText(mark_text(plan, value))
+
+    def _schedule_mark_update(self, *_args) -> None:
+        """The selection or the tracks changed: check the mark buttons once the
+        burst of changes is over (as _on_tracks_updated does for the status)."""
+        if self._closed or self._marks_pending:
+            return
+        try:
+            # the signals outlive this widget (cleanup is not always called):
+            # never hand a deleted widget to Qt (QTimer.singleShot crashes then)
+            self.isVisible()
+        except RuntimeError:  # wrapped C/C++ object has been deleted
+            self._closed = True
+            return
+        self._marks_pending = True
+        QTimer.singleShot(0, self._update_marks_later)
+
+    def _update_marks_later(self) -> None:
+        self._marks_pending = False
+        if not self._closed:
+            with contextlib.suppress(RuntimeError):  # the widget is being deleted
+                self.update_mark_buttons()
+
+    def update_mark_buttons(self) -> None:
+        """Enable each node-level mark button when it applies to a selected node;
+        else grey it out, with the reason in its tooltip. Looks at the selected
+        nodes and their neighbours only; selections above MARK_CHECK_LIMIT are not
+        checked (the buttons stay enabled, pressing one checks)."""
+        if self._closed:
+            return
+        tracks = self.tracks_viewer.tracks
+        selected = [] if tracks is None else self.tracks_viewer.selected_nodes.as_list
+        plans: dict[str, MarkPlan] | None = None
+        reason = ""
+        if tracks is None:
+            reason = NO_TRACKS_TIP
+        elif not selected:
+            reason = NOTHING_SELECTED_TIP
+        elif len(selected) <= MARK_CHECK_LIMIT:
+            try:
+                plans = plan_all(tracks, selected)
+            except (KeyError, ValueError, RuntimeError, IndexError):
+                plans = None  # e.g. the graph is being changed: check on pressing
+        for kind, button in self.mark_buttons.items():
+            tooltip = MARK_BUTTONS[kind][1]
+            if reason:
+                enabled, state = False, f"Disabled: {reason}"
+            elif plans is None:
+                enabled = True
+                state = (
+                    f"{len(selected)} nodes selected: which of them it applies to "
+                    "is checked when you press it."
+                )
+            else:
+                plan = plans[kind]
+                enabled = bool(plan)
+                state = (
+                    self._mark_state(plan)
+                    if enabled
+                    else (
+                        f"Disabled: none of the {plan.selected} selected node(s) is "
+                        f"{MARK_TARGETS[kind]}."
+                    )
+                )
+            button.setEnabled(enabled)
+            button.setToolTip(f"{tooltip}\n\n{state}")
+
+    @staticmethod
+    def _mark_state(plan: MarkPlan) -> str:
+        """Tooltip line of an enabled mark button: what it applies to."""
+        applies = plan.selected - plan.skipped
+        if plan.kind == DIVISION:
+            n = len(plan.nodes)
+            return (
+                f"Applies to {n} division{'s' if n != 1 else ''} ({applies} of the "
+                f"{plan.selected} selected node(s))."
+            )
+        return f"Applies to {applies} of the {plan.selected} selected node(s)."
+
     # ---------------------------------------------------------------- tracks
 
     def _on_tracks_updated(self, *_args) -> None:
+        self._schedule_mark_update()
         if self._closed or self.session.run_tracks is None:
             return
         if not self._status_pending:
@@ -1242,5 +1495,9 @@ class ProofreadingWidget(QWidget):
         ):
             with contextlib.suppress(TypeError, RuntimeError):
                 signal.disconnect(slot)
-        with contextlib.suppress(ValueError, KeyError, RuntimeError):
-            self.tracks_viewer.tracks_updated.disconnect(self._on_tracks_updated)
+        for signal, slot in (
+            (self.tracks_viewer.tracks_updated, self._on_tracks_updated),
+            (self.tracks_viewer.node_selection_updated, self._schedule_mark_update),
+        ):
+            with contextlib.suppress(ValueError, KeyError, RuntimeError):
+                signal.disconnect(slot)
