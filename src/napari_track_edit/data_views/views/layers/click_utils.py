@@ -52,7 +52,9 @@ def wait_for_release(event: Event) -> Generator[None, None, None]:
     Use this in a mouse drag callback before anything that may open a modal dialog
     (such as confirm_force_operation): a dialog opened while the button is still pressed
     takes the mouse release away from the canvas, which leaves napari and vispy in a
-    'button pressed' state and the viewer unresponsive to clicks.
+    'button pressed' state and the viewer unresponsive to clicks. The release is still
+    handled inside the drag generator, so the dialog itself must be opened later, with
+    run_after_mouse_event.
     """
 
     yield  # initial press
