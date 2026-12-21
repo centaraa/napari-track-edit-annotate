@@ -43,6 +43,7 @@ from napari_track_edit.proofreading.compare import (
 )
 from napari_track_edit.proofreading.scores import FEATURES, LinkScores, ScoreSettings
 from napari_track_edit.proofreading.storage import (
+    DIVISION_REVIEWED,
     END_REVIEWED,
     NODE_REVIEWED,
     PARENT0,
@@ -527,6 +528,7 @@ def test_node_level_reviews(original, corrected):
         "checked_start": START_REVIEWED,
         "checked_end": END_REVIEWED,
         "checked_node": NODE_REVIEWED,
+        "checked_division": DIVISION_REVIEWED,
     }
     result = compare(original, corrected)
     assert _flagged(result, "checked_start") == {31}
@@ -547,6 +549,7 @@ def test_node_level_reviews(original, corrected):
         "checked_start": [31],
         "checked_end": [30],
         "checked_node": [30],
+        "checked_division": [],
     }
     snapshots = [TracksSnapshot.from_tracks(t) for t in (original, corrected)]
     again = compare(*snapshots, node_reviewed=reviews)

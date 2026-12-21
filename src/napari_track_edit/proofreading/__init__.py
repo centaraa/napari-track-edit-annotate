@@ -17,7 +17,10 @@ finds when reviewing the high-scoring ones.
   that flickers from frame to frame, a jump out and back).
 - storage: the scores as edge attributes and on the links' target nodes, the original
   parent of every node (qc_parent0), and the review annotations (qc_reviewed for
-  links; qc_start_reviewed, qc_end_reviewed, qc_node_reviewed for node-level items).
+  links; qc_start_reviewed, qc_end_reviewed, qc_node_reviewed for node-level items;
+  qc_division_reviewed for a division confirmed as a whole).
+- marks: the review annotations set on selected nodes ("Mark the selected nodes":
+  starts, ends, one-node segments, divisions), each only where it applies.
 - compare: the original tracking against the corrected one, link by link and node
   by node (the ground truth for training), with every feature.
 - compare_cli: the comparison from the command line

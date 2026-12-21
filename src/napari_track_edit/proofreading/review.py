@@ -26,6 +26,11 @@ Some lists group differently, or are not one score per link:
 - "Track starts and ends" (LIFECYCLE): node-level items (no links), a start or end in
   mid-movie with the nodes that could continue it (see proofreading.lifecycle).
 
+Where "reviewed" is read: an item about links is reviewed when every link's target
+has qc_reviewed; a node-level item by its own flag (REVIEW_KEYS); an item of a
+division list (DIVISION_LISTS) also when every division of it (ReviewItem.divisions)
+has qc_division_reviewed on its mother.
+
 Every link is in at most one item of a list. Every list is sorted worst first, ties
 by the first frame, then by the first node id (see sort_items), so that the order
 does not depend on the order of the snapshot's nodes or links.
@@ -124,6 +129,14 @@ REVIEW_KEYS = {
     END_KIND: END_REVIEWED,
     SEGMENT_KIND: NODE_REVIEWED,
 }
+
+#: The lists whose items are about divisions (ReviewItem.divisions): an item of
+#: them is reviewed when all its links' targets have qc_reviewed, OR all its
+#: divisions' mothers have qc_division_reviewed (a division confirmed as a whole,
+#: with "Division reviewed" or "Links correct"). "Possible missed divisions" is not
+#: one of them: its item is a continuation link (reviewed by qc_reviewed on its
+#: target), there is no division to confirm.
+DIVISION_LISTS = frozenset({SUSPICIOUS, CASCADE, *DIVISION_FEATURES})
 
 
 def in_frames(times, frames: tuple[int, int] | None) -> np.ndarray:
@@ -315,6 +328,19 @@ class ReviewItem:
         if self.is_node_item:
             return REVIEW_KEYS.get(self.kind, NODE_REVIEWED)
         return REVIEWED
+
+    @property
+    def divisions(self) -> tuple[int, ...]:
+        """The dividing nodes (mothers) of an item of a division list: the links'
+        source for "Suspicious divisions", "Daughters too close" and "Daughter sizes
+        vs mother" (one item per division), every division of a "Short division
+        cascades" item; () for other items. The item also counts as reviewed when
+        all of them have qc_division_reviewed (see DIVISION_LISTS)."""
+        if self.feature == CASCADE:
+            return tuple(self.context_nodes)
+        if self.feature in DIVISION_LISTS:
+            return tuple(dict.fromkeys(source for source, _ in self.links))
+        return ()
 
     @property
     def units(self) -> tuple:

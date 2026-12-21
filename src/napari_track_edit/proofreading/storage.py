@@ -31,6 +31,10 @@ Per node (node attributes, saved with every node):
       confirmed the node as a real track start / end ("Track starts and ends").
     - ``qc_node_reviewed`` (bool, annotation): a person confirmed a one-node
       segment ("Segment size" items without links of their own).
+    - ``qc_division_reviewed`` (bool, annotation, on the dividing node): a person
+      confirmed the division as a whole, its number of daughters included
+      ("Division reviewed" on a selected mother or daughter, or "Links correct" on
+      an item of a division list; both also set qc_reviewed on the daughters).
     - ``qc_interesting`` (bool, annotation): biologically interesting.
     - ``qc_note`` (str, annotation): free text.
 
@@ -74,6 +78,8 @@ REVIEWED = "qc_reviewed"
 START_REVIEWED = "qc_start_reviewed"
 END_REVIEWED = "qc_end_reviewed"
 NODE_REVIEWED = "qc_node_reviewed"
+#: A division confirmed as a whole, on its dividing node (the mother).
+DIVISION_REVIEWED = "qc_division_reviewed"
 INTERESTING = "qc_interesting"
 NOTE = "qc_note"
 
@@ -122,6 +128,7 @@ QC_FEATURES: dict[str, tuple[str, str, object, bool]] = {
     START_REVIEWED: ("node", "bool", False, True),
     END_REVIEWED: ("node", "bool", False, True),
     NODE_REVIEWED: ("node", "bool", False, True),
+    DIVISION_REVIEWED: ("node", "bool", False, True),
     INTERESTING: ("node", "bool", False, True),
     NOTE: ("node", "str", "", True),
 }

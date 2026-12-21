@@ -202,6 +202,15 @@ SUMMARY_ROWS: list = [
             "(qc_node_reviewed)."
         ),
     ),
+    (
+        "checked_divisions",
+        "Divisions confirmed",
+        (
+            "Divisions confirmed as a whole (qc_division_reviewed on the dividing "
+            "node): 'Division reviewed' on a selected mother or daughter, or 'Links "
+            "correct' on an item of a division list."
+        ),
+    ),
 ]
 
 _last_dir = ""

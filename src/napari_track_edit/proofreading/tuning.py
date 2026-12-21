@@ -100,8 +100,11 @@ without a change counts as correct) and "checked only" (hits / (hits + unchanged
 items that were checked)), where an item is checked when every link's target is
 checked in the corrected version (qc_reviewed or the legacy corrected flag), or a
 node-level item's node has its review (qc_start_reviewed, qc_end_reviewed,
-qc_node_reviewed) or the legacy flag. Checked items are reliable negatives; unchecked
-unchanged items may just not have been looked at.
+qc_node_reviewed) or the legacy flag, or (division lists: "Suspicious divisions",
+"Daughters too close", "Daughter sizes vs mother", "Short division cascades") every
+division of the item (review.ReviewItem.divisions) was confirmed as a whole
+(compare's checked_division, from qc_division_reviewed on the mother). Checked items
+are reliable negatives; unchecked unchanged items may just not have been looked at.
 
 Command line: ``python -m napari_track_edit.proofreading.tuning_cli`` (see there).
 """
@@ -899,6 +902,7 @@ class _Movie:
     checked_start: np.ndarray
     checked_end: np.ndarray
     checked_node: np.ndarray
+    checked_division: np.ndarray  # the node's division confirmed as a whole
     is_start: np.ndarray
     is_end: np.ndarray
     # per link
@@ -960,6 +964,7 @@ def _prepare(
         "checked_start": node_label(_bool(nodes, "checked_start")),
         "checked_end": node_label(_bool(nodes, "checked_end")),
         "checked_node": node_label(_bool(nodes, "checked_node")),
+        "checked_division": node_label(_bool(nodes, "checked_division")),
         "is_start": node_label(_bool(nodes, "is_start")),
         "is_end": node_label(_bool(nodes, "is_end")),
     }
@@ -1168,6 +1173,18 @@ def count_items(
             np.where(kinds == END_KIND, movie.checked_end[nr], movie.checked_node[nr]),
         )
         checked |= has_node & (review | movie.legacy[nr])
+    if kind == DIVISION_KIND:
+        # or every division of the item confirmed as a whole (qc_division_reviewed)
+        n_div = np.fromiter((len(it.divisions) for it in items), np.int64, m)
+        div_rows = snap.rows_of(
+            np.fromiter((d for it in items for d in it.divisions), np.int64)
+        )
+        item_of_div = np.repeat(np.arange(m), n_div)
+        div_checked = (div_rows >= 0) & movie.checked_division[np.maximum(div_rows, 0)]
+        unchecked_divisions = np.bincount(
+            item_of_div, weights=(~div_checked).astype(np.float64), minlength=m
+        )
+        checked |= (n_div > 0) & (unchecked_divisions == 0)
 
     # positives covered by an item in the window
     use_link = in_window[item_of_link]

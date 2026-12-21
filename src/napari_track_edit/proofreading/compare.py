@@ -69,6 +69,11 @@ frame in the original, see TracksSnapshot.diameter_at)
   ``qc_node_reviewed`` annotations (a track start or end confirmed in "Track starts
   and ends", a one-node segment confirmed in "Segment size"). They are not part of
   ``checked``, which is about the node's incoming link. False for deleted nodes.
+- ``checked_division``: the node's division was confirmed as a whole in the
+  corrected version (its ``qc_division_reviewed``, on the dividing node: "Division
+  reviewed", or "Links correct" on an item of a division list). For the tuning, an
+  item of a division list whose divisions are all checked_division is a reliable
+  negative. False for deleted nodes.
 
 Size-based labels need node sizes (num_pixels or area); without them sizes are NaN and
 resegmented / fragment_merged / split depend on the positions only (resegmented) or
@@ -131,6 +136,7 @@ from napari_track_edit.proofreading import (
 )
 from napari_track_edit.proofreading.scores import FEATURES
 from napari_track_edit.proofreading.storage import (
+    DIVISION_REVIEWED,
     END_REVIEWED,
     NODE_REVIEWED,
     START_REVIEWED,
@@ -154,6 +160,7 @@ NODE_REVIEW_COLUMNS: dict[str, str] = {
     "checked_start": START_REVIEWED,
     "checked_end": END_REVIEWED,
     "checked_node": NODE_REVIEWED,
+    "checked_division": DIVISION_REVIEWED,
 }
 
 
@@ -321,6 +328,12 @@ class Comparison:
             "checked_starts": int(n["checked_start"].sum()),
             "checked_ends": int(n["checked_end"].sum()),
             "checked_one_node_segments": int(n["checked_node"].sum()),
+            # tables written before qc_division_reviewed have no such column
+            "checked_divisions": (
+                int(div["checked_division"].sum())
+                if "checked_division" in div.columns
+                else 0
+            ),
             "checked_links_removed": int((removed & lk["checked"]).sum()),
             "checked_links_added": int(((lk["status"] == ADDED) & lk["checked"]).sum()),
         }

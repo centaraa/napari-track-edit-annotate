@@ -346,6 +346,47 @@ def test_patch_views(benchmark, make_napari_viewer, qtbot, bench_params):
     )
 
 
+@pytest.mark.parametrize("n_selected", [1, 200, 1000])
+def test_mark_buttons_on_selection(
+    benchmark, make_napari_viewer, qtbot, bench_params, n_selected
+):
+    """Check which "Mark the selected nodes" buttons apply after the selection
+    changed (runs on every selection change): the selected nodes and their
+    neighbours only. 1000 is MARK_CHECK_LIMIT, the largest selection checked."""
+    from napari_track_edit.application_menus.proofreading_widget import (
+        MARK_CHECK_LIMIT,
+    )
+
+    assert n_selected <= MARK_CHECK_LIMIT
+    tv, widget = _ran_app(make_napari_viewer, qtbot, bench_params)
+    nodes = [int(n) for n in tv.tracks.graph_solution.node_ids()][:n_selected]
+    tv.selected_nodes.add_list(nodes, append=False)
+    qtbot.wait(1)
+    benchmark.pedantic(widget.update_mark_buttons, rounds=ROUNDS, iterations=1)
+
+
+def test_mark_division(benchmark, make_napari_viewer, qtbot, bench_params):
+    """ "Division reviewed" on a selected daughter: plan, write the mother's and the
+    daughters' flags, patch the Table, refresh the list's status (toggles on and
+    off in turn)."""
+    from napari_track_edit.proofreading.marks import DIVISION
+
+    tv, widget = _ran_app(make_napari_viewer, qtbot, bench_params)
+    edges = widget.scores.edges
+    sources, counts = np.unique(edges[:, 0], return_counts=True)
+    mother = int(sources[counts >= 2][0])
+    daughter = int(edges[edges[:, 0] == mother, 1][0])
+    tv.selected_nodes.add_list([daughter], append=False)
+    qtbot.wait(1)
+
+    def mark():
+        widget.mark_selection(DIVISION)
+        qtbot.wait(1)
+
+    benchmark.pedantic(mark, rounds=ROUNDS, iterations=1)
+    assert "division" in widget.status.text()
+
+
 def test_show_item_panel(benchmark, make_napari_viewer, qtbot, bench_params):
     """The "Next to fix" panel for one item: its problems (one icon per problem, the
     pattern hints) and its text, built again each round (as for a newly selected

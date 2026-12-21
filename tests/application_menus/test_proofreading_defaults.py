@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import gc
 import json
 
 import numpy as np
@@ -18,7 +19,8 @@ import zarr
 from funtracks.data_model import Tracks
 from funtracks.import_export import import_from_geff
 from funtracks.utils.tracksdata_utils import create_empty_graph
-from qtpy.QtWidgets import QDialog, QMessageBox
+from qtpy.QtCore import QEvent
+from qtpy.QtWidgets import QApplication, QDialog, QMessageBox
 
 from napari_track_edit.application_menus.proofreading_session import (
     DEFAULT_VOXEL_SIZE,
@@ -95,6 +97,14 @@ def _close_sessions(make_napari_viewer, qtbot):
         session.close()
         qtbot.waitUntil(lambda s=session: not s.running, timeout=10000)
     _SESSIONS.clear()
+    # Destroy this test's widgets now (their pyqtgraph histograms included), not
+    # whenever the garbage collector next runs: a histogram destroyed during a
+    # later test's event processing gets events for its deleted parts (an access
+    # violation in pyqtgraph's LabelItem / InfiniteLine). Closing leaves the
+    # deletes to deleteLater, which only the event loop runs (see
+    # tests/data_views/conftest.py).
+    QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    gc.collect()
 
 
 def _app(make_napari_viewer, qtbot, tracks: Tracks | None = None):
