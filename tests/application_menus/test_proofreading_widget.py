@@ -829,10 +829,18 @@ def test_panel_shows_item_and_link_values(after_run):
     assert widget.position_label.text() == "Item 1 of 2 (2 open) — open"
     track = tracks.get_track_id(17)
     assert widget.item_label.text() == (
-        f"<b>Largest z-score: {STEP_Z_STEP:.2f}</b><br>"
-        f"Track {track}, frames 4–5<br>"
-        + _link_line(STEP_LINK, "31.0", f"{STEP_Z_STEP:.1f}", scores=scores)
+        f"<b>Largest z-score: {STEP_Z_STEP:.2f}</b><br>Track {track}, frames 4–5"
     )
+    # the numbers of each link as text under "Details"
+    assert widget.details_label.text() == _link_line(
+        STEP_LINK, "31.0", f"{STEP_Z_STEP:.1f}", scores=scores
+    )
+    # and as icons: one row per link, the step outlined (it put the item on the list)
+    assert [row.link for row in widget.problem_rows] == [STEP_LINK]
+    (step,) = [i.problem for i in widget.icon_labels if i.problem.primary]
+    assert step.kind == "step"
+    assert step.value_text == f"z {STEP_Z_STEP:.1f}"
+    assert step.param("step") == pytest.approx(31.0)
     for button in (
         widget.previous_button,
         widget.show_button,
@@ -846,12 +854,16 @@ def test_panel_shows_item_and_link_values(after_run):
     assert widget.position_label.text() == "Item 2 of 2 (2 open) — open"
     track = tracks.get_track_id(6)
     assert widget.item_label.text() == (
-        f"<b>Largest z-score: {STEP_Z_OUT:.2f}</b><br>"
-        f"Track {track}, frames 4–6<br>"
-        + _link_line(JUMP_BACK_LINKS[0], "20.0", f"{STEP_Z_OUT:.1f}", scores=scores)
-        + "<br>"
+        f"<b>Largest z-score: {STEP_Z_OUT:.2f}</b><br>Track {track}, frames 4–6"
+        "<br><b>Pattern:</b> Jumps out and back: node 6 is off the track for one "
+        "frame (a wrong node linked, or the nucleus missing there)."
+    )
+    assert widget.details_label.text() == (
+        _link_line(JUMP_BACK_LINKS[0], "20.0", f"{STEP_Z_OUT:.1f}", scores=scores)
+        + "\n"
         + _link_line(JUMP_BACK_LINKS[1], "18.0", f"{STEP_Z_BACK:.1f}", scores=scores)
     )
+    assert [row.link for row in widget.problem_rows] == list(JUMP_BACK_LINKS)
 
 
 def test_panel_shows_size_change(make_napari_viewer, qtbot):
@@ -861,7 +873,12 @@ def test_panel_shows_size_change(make_napari_viewer, qtbot):
     _pixel_units(widget.session)
     _run(widget, qtbot)
     # same size everywhere: ratio 1 (log2 0), z 0; the list's |log2 ratio| shown too
-    assert "size ×1.00 (log2 +0.00, z 0.0)," in widget.item_label.text()
+    assert "size ×1.00 (log2 +0.00, z 0.0)," in widget.details_label.text()
+    # a normal size change has no icon unless Details are shown
+    assert not [i for i in widget.icon_labels if i.problem.kind == "size"]
+    widget.details.setChecked(True)
+    (size,) = [i.problem for i in widget.icon_labels if i.problem.kind == "size"]
+    assert (size.value_text, size.severity) == ("×1.0", 0)
 
 
 def test_panel_without_selection_counts_open_items(after_run):
@@ -1485,11 +1502,16 @@ def test_swap_items(make_napari_viewer, qtbot):
     track_a, track_b = (tracks_viewer.tracks.get_track_id(n) for n in (7, 27))
     assert _text(widget, 0, _TRACK) == f"{track_a} & {track_b}"
     # the panel names both tracks and gives each link's values
-    text = widget.item_label.text()
-    assert f"Tracks {track_a} &amp; {track_b}" in text
+    assert f"Tracks {track_a} &amp; {track_b}" in widget.item_label.text()
+    text = widget.details_label.text()
     assert "7→8: " in text
     assert "27→28: " in text
     assert "swap 26.00" in text
+    # a swap icon per link, outlined, the two tracks crossing
+    swaps = [i.problem for i in widget.icon_labels if i.problem.kind == "swap"]
+    assert [p.value_text for p in swaps] == ["26.00", "26.00"]
+    assert all(p.primary for p in swaps)
+    assert swaps[0].param("a1") > swaps[0].param("b1")
     # selecting it selects both tracks around the encounter, not only two nodes
     widget.table.clearSelection()
     widget.table.selectRow(0)
@@ -1525,7 +1547,9 @@ def test_scores_updated_after_edit_keep_selection_and_qc_in(after_run, qtbot):
     assert widget.status.text() == "Scores updated."
     assert widget.session.last_was_live
     # the deleted link is no longer scored
-    assert f"{source}→{target}: not scored" in widget.item_label.text()
+    assert f"{source}→{target}: not scored" in widget.details_label.text()
+    (row,) = [r for r in widget.problem_rows if r.link == (source, target)]
+    assert not row.scored
     # the edge attributes follow, the nodes' qc_in_* keep the full scoring's values
     assert tracks.get_node_attr(target, node_key(SCORE)) == stored
 
@@ -1676,8 +1700,13 @@ def _assert_panel_shows_selection(widget) -> None:
     t0, t1 = item.time_range
     assert f"frames {t0}–{t1}" in text
     assert " &amp; ".join(str(t) for t in item.track_ids) in text
+    details = widget.details_label.text()
     for link in item.links:
-        assert html.escape(widget._link_values(link)) in text
+        assert widget._link_values(link) in details
+    # the icon rows are about the item's links
+    assert [r.link for r in widget.problem_rows if r.link is not None] == list(
+        item.links[:8]
+    )
     assert widget.correct_button.isEnabled()
 
 

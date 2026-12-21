@@ -149,6 +149,10 @@ def test_track_start_item(scored, qtbot):
     assert "Track starts and ends: 6.00" in panel
     assert "start of a 6-frame segment; no candidate parents nearby" in panel
     assert f"Start node {START}" in panel
+    # its icon: the track starting at the node, no candidate parent
+    (start,) = widget.icon_labels
+    assert (start.problem.kind, start.problem.value_text) == ("start", "none")
+    assert start.toolTip().startswith("Track start in mid-movie: Start of a 6-frame")
     # Node correct: the start is marked reviewed (qc_start_reviewed), not the
     # node's incoming link (qc_reviewed)
     assert widget.correct_button.text() == "Node correct ✓ — next"
@@ -187,8 +191,12 @@ def test_daughters_too_close_item(scored, qtbot):
     assert item.score == pytest.approx(0.4)
     assert "Daughters too close: 0.40" in widget.item_label.text()
     assert "division: daughters 0.40–0.40 × diameter apart" in (
-        widget.item_label.text()
+        widget.details_label.text()
     )
+    # the division's own icon: the daughters that far apart, outlined
+    (sep,) = [i.problem for i in widget.icon_labels if i.problem.kind == "div_sep"]
+    assert (sep.value_text, sep.primary, sep.severity) == ("0.40 d", True, 2)
+    assert widget.problem_rows[0].label == f"Division of {MOTHER}"
     widget.links_correct_and_next()
     assert tracks.get_node_attr(DAUGHTERS[0], REVIEWED) is True
     assert tracks.get_node_attr(DAUGHTERS[1], REVIEWED) is True
