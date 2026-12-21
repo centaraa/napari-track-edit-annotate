@@ -324,6 +324,45 @@ class TracksSnapshot:
         starts = np.flatnonzero(np.r_[True, np.diff(labels[order]) != 0])
         return self.node_ids[order[starts]][labels]
 
+    @cached_property
+    def continuation_links(self) -> tuple[np.ndarray, np.ndarray]:
+        """(N,) index (into edges) of the continuation link arriving at each node and
+        of the one leaving it, -1 where there is none: the neighbouring links of a
+        link along its segment, found without a search (the problem icons of the
+        Proofreading tab walk a few links back and forth with these)."""
+        n = len(self.node_ids)
+        link_in = np.full(n, -1, dtype=np.int64)
+        link_out = np.full(n, -1, dtype=np.int64)
+        cont = np.flatnonzero(self.link_kinds == CONTINUATION)
+        link_in[self.target_rows[cont]] = cont
+        link_out[self.source_rows[cont]] = cont
+        return link_in, link_out
+
+    @cached_property
+    def _edge_keys(self) -> tuple[np.ndarray, np.ndarray]:
+        """The links as sorted keys (source row * N + target row) and the edge index
+        of each sorted key (computed once; see edge_index)."""
+        n = len(self.node_ids)
+        keys = self.source_rows.astype(np.int64) * n + self.target_rows
+        order = np.argsort(keys, kind="stable")
+        return keys[order], order
+
+    def edge_index(self, links) -> np.ndarray:
+        """Index into edges of each (source, target) link, -1 for links that are not
+        in the snapshot. A binary search per link, no scan over all links."""
+        links = np.asarray(links, dtype=np.int64).reshape(-1, 2)
+        result = np.full(len(links), -1, dtype=np.int64)
+        if len(links) == 0 or len(self.edges) == 0:
+            return result
+        rows = self.rows_of(links.ravel()).reshape(-1, 2)
+        known = (rows >= 0).all(axis=1)
+        keys, order = self._edge_keys
+        wanted = rows[:, 0] * len(self.node_ids) + rows[:, 1]
+        pos = np.clip(np.searchsorted(keys, wanted), 0, len(keys) - 1)
+        found = known & (keys[pos] == wanted)
+        result[found] = order[pos[found]]
+        return result
+
     @property
     def link_segments(self) -> np.ndarray:
         """(E,) segment each link belongs to, for per-segment computations: the

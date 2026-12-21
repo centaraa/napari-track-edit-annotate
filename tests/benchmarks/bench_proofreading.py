@@ -344,3 +344,19 @@ def test_patch_views(benchmark, make_napari_viewer, qtbot, bench_params):
         rounds=ROUNDS,
         iterations=1,
     )
+
+
+def test_show_item_panel(benchmark, make_napari_viewer, qtbot, bench_params):
+    """The "Next to fix" panel for one item: its problems (one icon per problem, the
+    pattern hints) and its text, built again each round (as for a newly selected
+    item; the icons come from their cache after the first round)."""
+    _, widget = _ran_app(make_napari_viewer, qtbot, bench_params)
+    widget.table.selectRow(0)
+    qtbot.wait(1)
+
+    def setup():
+        widget._problems_key = None  # forget the item shown: build it again
+        return (), {}
+
+    benchmark.pedantic(widget._update_current, setup=setup, rounds=ROUNDS, iterations=1)
+    assert widget.problem_rows

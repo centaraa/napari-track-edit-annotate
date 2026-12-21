@@ -539,8 +539,12 @@ def assert_panel_shows_selection(widget: ProofreadingWidget) -> None:
     )
     text = widget.item_label.text()
     assert f"{item.score:.2f}" in text
+    # the links' numbers under "Details", their icons one row per link
+    details = widget.details_label.text()
     for source, target in item.links[:PANEL_LINKS]:
-        assert f"{source}→{target}" in text
+        assert f"{source}→{target}" in details
+    links = [row.link for row in widget.problem_rows if row.link is not None]
+    assert links == list(item.links[:PANEL_LINKS])
 
 
 @pytest.fixture
@@ -1758,7 +1762,7 @@ def test_tracks_without_sizes(make_app, qtbot):
             assert (n_above, n_total) == (0, 0)
         assert hist_counts(app.st, STEP)[1] == N_SMALL_LINKS
         pr = app.pr
-        assert "size –" in pr.item_label.text()
+        assert "size –" in pr.details_label.text()
         app.list_by(SIZE_Z)
         assert pr.position_label.text() == NOTHING_LISTED
         app.type_into(pr.threshold, -1000)

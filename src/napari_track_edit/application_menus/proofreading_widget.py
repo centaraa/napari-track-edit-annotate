@@ -5,6 +5,15 @@ tab changes them). This tab lists the links whose chosen score is at least a
 threshold, grouped per track (per pair of tracks for swaps), and shows one item at a
 time: the next one to fix. The full list can be shown too.
 
+The item to fix is shown as small pictures, one per problem and one row per link
+(application_menus.problem_icons draws them, proofreading.problems finds the problems):
+what is wrong is seen at a glance, e.g. a size that flickers up and down over three
+links, which a line of numbers per link hides. The score that put the item on the
+list is outlined; scores in their normal range are left out. "Details" shows every
+number of every link as text (to read exactly and copy) and the normal scores' icons
+too. The icons of an item are built once when it is shown, not on every status
+refresh (see _show_problems).
+
 For an item: fix it with the normal editing tools (its status becomes "link changed"
 when one of its links no longer exists in the graph, so undo and redo need no
 bookkeeping), or press "Links correct" when it is right (qc_reviewed), or skip it.
@@ -28,6 +37,7 @@ import html
 import napari
 import numpy as np
 from qtpy.QtCore import QAbstractTableModel, QEvent, QModelIndex, Qt, QTimer
+from qtpy.QtGui import QPalette
 from qtpy.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -44,6 +54,10 @@ from qtpy.QtWidgets import (
     QWidget,
 )
 
+from napari_track_edit.application_menus.problem_icons import (
+    ProblemIcon,
+    problem_pixmap,
+)
 from napari_track_edit.application_menus.proofreading_session import (
     LIST_KEYS,
     SCORE_INFO,
@@ -57,6 +71,7 @@ from napari_track_edit.proofreading.divisions import (
     SKIP,
 )
 from napari_track_edit.proofreading.lifecycle import still_open
+from napari_track_edit.proofreading.problems import ProblemContext, ProblemRow
 from napari_track_edit.proofreading.review import (
     END_KIND,
     MISSED_DIVISION,
@@ -106,6 +121,9 @@ NODE_CORRECT = "Node correct ✓ — next"
 
 #: Links of an item shown with their values in the panel, at most.
 PANEL_LINKS = 8
+
+#: Width of a row's label (the link and its frames) in the panel, in pixels.
+ROW_LABEL_WIDTH = 96
 
 #: Wait this long (ms) after the last change of the threshold box before listing.
 THRESHOLD_DELAY = 300
@@ -382,6 +400,37 @@ class ProofreadingWidget(QWidget):
         self.item_label.setWordWrap(True)
         self.item_label.setTextFormat(Qt.RichText)
         layout.addWidget(self.item_label)
+
+        # one row of problem icons per link (and one for the item as a whole)
+        self.problems_box = QWidget()
+        self.problems_layout = QVBoxLayout()
+        self.problems_layout.setContentsMargins(0, 0, 0, 0)
+        self.problems_layout.setSpacing(2)
+        self.problems_box.setLayout(self.problems_layout)
+        layout.addWidget(self.problems_box)
+        #: The rows shown for the selected item (with all their problems) and the
+        #: icons shown (ProblemIcon), for the panel and its tests.
+        self.problem_rows: list[ProblemRow] = []
+        self.icon_labels: list[ProblemIcon] = []
+        self._problems_key = None
+        self._context_key = None
+        self._context: ProblemContext | None = None
+        self._hints: list[str] = []
+
+        self.details = QCheckBox("Details")
+        self.details.setToolTip(
+            "Show every score of the item's links as text (exact numbers, can be "
+            "selected and copied), and also the icons of the scores in their normal "
+            "range (grey)."
+        )
+        self.details.toggled.connect(self._on_details_toggled)
+        layout.addWidget(self.details)
+        self.details_label = QLabel("")
+        self.details_label.setWordWrap(True)
+        self.details_label.setTextFormat(Qt.PlainText)
+        self.details_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.details_label.setVisible(False)
+        layout.addWidget(self.details_label)
 
         row = QHBoxLayout()
         self.previous_button = QPushButton("◀ Previous")
@@ -929,7 +978,7 @@ class ProofreadingWidget(QWidget):
         self.correct_button.setText(NODE_CORRECT if node_item else LINKS_CORRECT)
         if not has_scores:
             self.position_label.setText("Score the links to start.")
-            self.item_label.setText("")
+            self._clear_item()
             return
         if n == 0:
             off = self.session.switched_off(self.review_by.currentData())
@@ -947,11 +996,11 @@ class ProofreadingWidget(QWidget):
                     else f"{NOTHING_LISTED} Only frames {frames[0]}–{frames[1]} are "
                     "listed (Proofreading settings tab)."
                 )
-            self.item_label.setText("")
+            self._clear_item()
             return
         if row is None:
             self.position_label.setText(f"{n_open} of {n} items open.")
-            self.item_label.setText("")
+            self._clear_item()
             return
         item = self.model.items[row]
         info = SCORE_INFO.get(item.feature)
@@ -959,20 +1008,128 @@ class ProofreadingWidget(QWidget):
         tracks = " & ".join(str(t) for t in item.track_ids)
         t0, t1 = item.time_range
         self.position_label.setText(f"Item {row + 1} of {n} ({n_open} open) — {status}")
-        shown = item.links[:PANEL_LINKS]
-        lines = [html.escape(self._link_values(link)) for link in shown]
-        if len(item.links) > len(shown):
-            lines.append(f"… and {len(item.links) - len(shown)} more link(s)")
+        # the icons first: they find the item's patterns (hints) too
+        self._show_problems(item)
+        node = ""
         if not item.links and item.node is not None:
             what = f"{item.kind} node" if item.kind else "node"
-            lines.append(html.escape(f"{what.capitalize()} {item.node}"))
-        note = f"<i>{html.escape(item.note)}</i><br>" if item.note else ""
+            node = "<br>" + html.escape(f"{what.capitalize()} {item.node}")
+        note = f"<br><i>{html.escape(item.note)}</i>" if item.note else ""
+        hints = "".join(
+            f"<br><b>Pattern:</b> {html.escape(hint)}" for hint in self._hints
+        )
         label = html.escape(info.label if info else item.feature)
         self.item_label.setText(
             f"<b>{label}: {item.score:.2f}</b><br>"
             f"Track{'s' if len(item.track_ids) > 1 else ''} {html.escape(tracks)}, "
-            f"frames {t0}–{t1}<br>{note}{'<br>'.join(lines)}"
+            f"frames {t0}–{t1}{node}{note}{hints}"
         )
+        # the old text: every number of every link, to read exactly and copy
+        shown = item.links[:PANEL_LINKS]
+        lines = [self._link_values(link) for link in shown]
+        if len(item.links) > len(shown):
+            lines.append(f"… and {len(item.links) - len(shown)} more link(s)")
+        self.details_label.setText("\n".join(lines))
+
+    def _clear_item(self) -> None:
+        """No item selected: an empty panel."""
+        self.item_label.setText("")
+        self.details_label.setText("")
+        self._show_problems(None)
+
+    # ---------------------------------------------------------------- icons
+
+    def _problem_context(self) -> ProblemContext | None:
+        """What the icons are read from, made again when the scores, thresholds or
+        settings changed (cheap: no work over all links)."""
+        session = self.session
+        if session.snapshot is None or session.scores is None:
+            return None
+        key = (
+            id(session.snapshot),
+            id(session.scores),
+            tuple(sorted(session.thresholds.items())),
+            session.settings.combine,
+            session.review_settings,
+        )
+        if key != self._context_key:
+            self._context_key = key
+            self._context = ProblemContext(
+                session.snapshot,
+                session.scores,
+                session.thresholds,
+                {k: SCORE_INFO[k].direction for k in SCORE_INFO},
+                combine=session.settings.combine,
+                review_settings=session.review_settings,
+            )
+        return self._context
+
+    def _dark_theme(self) -> bool:
+        return self.palette().color(QPalette.Window).lightness() < 128
+
+    def _show_problems(self, item: ReviewItem | None) -> None:
+        """One row of icons per link of the item (and one for the item as a whole),
+        built again only when the item, the scores, the thresholds, the Details
+        toggle or the display changed."""
+        context = self._problem_context() if item is not None else None
+        details = self.details.isChecked()
+        dark = self._dark_theme()
+        dpr = self.devicePixelRatioF()
+        key = (item, self._context_key, details, dark, dpr)
+        if key == self._problems_key:
+            return
+        self._problems_key = key
+        layout = self.problems_layout
+        while layout.count():
+            child = layout.takeAt(0).widget()
+            if child is not None:
+                child.hide()
+                child.deleteLater()
+        self.problem_rows, self.icon_labels, self._hints = [], [], []
+        if item is None or context is None:
+            return
+        self.problem_rows = context.rows(item, max_links=PANEL_LINKS)
+        self._hints = context.hints(item)
+        for row in self.problem_rows:
+            shown = [p for p in row.problems if details or p.shown]
+            if row.link is None and not shown:
+                continue  # the item's own row has nothing to show
+            layout.addWidget(self._problem_row(row, shown, dark, dpr))
+        more = len(item.links) - PANEL_LINKS
+        if more > 0:
+            layout.addWidget(QLabel(f"… and {more} more link(s)"))
+
+    def _problem_row(self, row: ProblemRow, shown, dark: bool, dpr: float) -> QWidget:
+        """A row: the link (or what the item is about) and its frames, then an icon
+        per problem."""
+        widget = QWidget()
+        line = QHBoxLayout()
+        line.setContentsMargins(0, 0, 0, 0)
+        line.setSpacing(4)
+        name = QLabel(
+            f"<b>{html.escape(row.label)}</b><br>"
+            f"<span style='color: gray'>{html.escape(row.frames)}</span>"
+        )
+        name.setTextFormat(Qt.RichText)
+        name.setMinimumWidth(ROW_LABEL_WIDTH)
+        line.addWidget(name)
+        if not row.scored:
+            line.addWidget(QLabel("not scored (changed since the scoring)"))
+        elif not shown:
+            quiet = QLabel("no notable score")
+            quiet.setEnabled(False)
+            line.addWidget(quiet)
+        for problem in shown:
+            icon = ProblemIcon(problem, problem_pixmap(problem, dpr=dpr, dark=dark))
+            self.icon_labels.append(icon)
+            line.addWidget(icon)
+        line.addStretch(1)
+        widget.setLayout(line)
+        return widget
+
+    def _on_details_toggled(self, on: bool) -> None:
+        self.details_label.setVisible(on)
+        self._update_current()
 
     # ---------------------------------------------------------------- selection
 

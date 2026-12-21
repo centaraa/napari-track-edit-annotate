@@ -11,6 +11,10 @@ finds when reviewing the high-scoring ones.
 - divisions: division features, frame gaps and short division cascades.
 - review: the review lists, high-scoring links grouped per segment (or per
   division, cascade, start/end node).
+- problems: what is wrong with a review item, one problem per kind (a long step, a
+  size jump, a swap, ...) with its severity against the list thresholds, the inputs
+  of its icon in the Proofreading tab, and patterns over consecutive links (a size
+  that flickers from frame to frame, a jump out and back).
 - storage: the scores as edge attributes and on the links' target nodes, the original
   parent of every node (qc_parent0), and the review annotations (qc_reviewed for
   links; qc_start_reviewed, qc_end_reviewed, qc_node_reviewed for node-level items).

@@ -550,8 +550,12 @@ def assert_panel_shows_selection(widget: ProofreadingWidget) -> None:
     )
     text = widget.item_label.text()
     assert f"{item.score:.2f}" in text
+    # the links' numbers under "Details", their icons one row per link
+    details = widget.details_label.text()
     for source, target in item.links[:PANEL_LINKS]:
-        assert f"{source}→{target}" in text
+        assert f"{source}→{target}" in details
+    links = [row.link for row in widget.problem_rows if row.link is not None]
+    assert links == list(item.links[:PANEL_LINKS])
     if not item.links and item.node is not None:
         assert f"{item.node}" in text
 

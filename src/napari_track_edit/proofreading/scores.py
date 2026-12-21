@@ -315,6 +315,10 @@ class LinkScores:
     values: dict[str, np.ndarray] = field(default_factory=dict)
     swap_pairs: SwapPairs = field(default_factory=SwapPairs.empty)
     segment_sizes: SegmentSizes | None = None
+    #: (E, D) the local drift of each link (see local_drift), for the relative step
+    #: icon of the Proofreading tab; None when neither the relative step nor the
+    #: ambiguity was computed.
+    drift: np.ndarray | None = None
 
     def __len__(self) -> int:
         return len(self.edges)
@@ -950,10 +954,14 @@ def compute_link_scores(
     # the kd-tree the lists' neighbour searches use, built here (in the scoring
     # thread) rather than on the main thread when a list is first shown
     _ = snapshot._space_time_tree
+    # and the lookups the problem icons use for the item shown (neighbouring links,
+    # a link's index), so that showing an item never builds them
+    _ = snapshot.continuation_links, snapshot._edge_keys
     report(1.0)
     return LinkScores(
         edges=snapshot.edges.copy(),
         values=values,
         swap_pairs=pairs,
         segment_sizes=sizes,
+        drift=geometry.drift if settings.rel_step or settings.ambiguity else None,
     )
