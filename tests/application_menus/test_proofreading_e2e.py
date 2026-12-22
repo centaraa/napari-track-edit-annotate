@@ -2067,6 +2067,11 @@ def test_burst_of_edits_and_undos(make_app, qtbot):
         tracks = app.tracks
         app.score_all()
         pr, session = app.pr, app.session
+        # a burst is what comes within the live re-scoring delay (300 ms). Three
+        # undo key presses, each redrawing the layers, took longer than that with
+        # the software OpenGL (Mesa llvmpipe) of a CI runner, which then rightly
+        # re-scored twice. A longer delay keeps each burst in one.
+        session._rescore_timer.setInterval(3000)
         live_updates: list[bool] = []
         session.scores_changed.connect(live_updates.append)
         app.click_check(pr.show_list)
