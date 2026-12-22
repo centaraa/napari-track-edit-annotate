@@ -1000,6 +1000,10 @@ def test_delete_and_undo_within_the_debounce(make_app, qtbot):
         tracks = app.tracks
         app.score_all()
         pr, session = app.pr, app.session
+        # the undo (Table tab, key press, redraw) must come within the live
+        # re-scoring delay (300 ms); on the slow macOS runner it once did not, and
+        # the live re-scoring after the delete then rightly moved the list on
+        session._rescore_timer.setInterval(3000)
         item = app.selected_item()
         link = item.links[0]
         values = {f: tracks.get_edge_attr(link, f) for f in FEATURES}
