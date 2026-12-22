@@ -907,6 +907,52 @@ class ColoredTableWidget(QWidget):
         finally:
             self._syncing = False
 
+    def update_values(self, column: str, nodes, values) -> bool:
+        """Change one column's cells for some nodes, without rebuilding the table.
+
+        Much cheaper than update_data on a large table.
+
+        Args:
+            column: Column header (the feature's display name).
+            nodes: Node ids (array-like). Nodes not in the table are skipped.
+            values: New value per node, in the same order (array-like).
+
+        Returns:
+            False if the column is not in the table (call update_data instead).
+        """
+        array = self._table.get(column)
+        if array is None:
+            return False
+        nodes = np.asarray(nodes, dtype=np.int64).ravel()
+        if len(nodes) == 0:
+            return True
+        rows = np.fromiter(
+            (self._id_to_row.get(node, -1) for node in nodes.tolist()),
+            dtype=np.int64,
+            count=len(nodes),
+        )
+        hit = rows >= 0
+        if not hit.any():
+            return True
+        if array.dtype.kind in ("U", "S"):
+            # fixed width strings truncate on assignment
+            array = array.astype(object)
+            self._table[column] = array
+        elif not array.flags.writeable:
+            array = array.copy()
+            self._table[column] = array
+        values = np.asarray(values, dtype=object).ravel()[hit]
+        if array.dtype != object:
+            values = values.astype(array.dtype)
+        array[rows[hit]] = values
+        # the model holds the same dict, so it sees the new values
+        col = list(self._table.keys()).index(column)
+        self._model.dataChanged.emit(
+            self._model.index(int(rows[hit].min()), col),
+            self._model.index(int(rows[hit].max()), col),
+        )
+        return True
+
     def _sort_table(self, column_index: int) -> None:
         """Sorts the table in ascending or descending order
 

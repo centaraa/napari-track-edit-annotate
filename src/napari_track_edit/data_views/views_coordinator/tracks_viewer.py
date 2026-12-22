@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import contextmanager
 from typing import Optional
 
 import napari
 import pandas as pd
-from funtracks.actions import AddNode, BasicAction, DeleteNode
+from funtracks.actions import Action, AddNode, BasicAction, DeleteNode
 from funtracks.data_model import Tracks
 from funtracks.exceptions import InvalidActionError
 from funtracks.user_actions import (
@@ -17,7 +18,8 @@ from funtracks.user_actions import (
     UserSwapPredecessors,
     get_track_id_options,
 )
-from napari.utils.notifications import show_warning
+from funtracks.user_actions._connect_utils import connection_pairs, find_conflicts
+from napari.utils.notifications import show_info, show_warning
 from psygnal import Signal
 from qtpy.QtWidgets import QMessageBox
 
@@ -45,6 +47,11 @@ from napari_track_edit.data_views.views.tree_view.tree_widget_utils import (
     extract_lineage_tree,
     extract_sorted_tracks,
 )
+from napari_track_edit.data_views.views_coordinator.force_report import (
+    UNDO_HINT,
+    ForcedEditReport,
+    describe_forced_edit,
+)
 from napari_track_edit.data_views.views_coordinator.groups import (
     CollectionWidget,
 )
@@ -68,6 +75,22 @@ BASE_TEXT = (
     "Current display mode : "
 )
 
+#: shown when forcing without asking is switched on
+FORCE_ON_TEXT = (
+    "Forcing rule-breaking edits without asking: conflicting links are deleted "
+    "without a question, and every forced edit is reported. 'Stop forcing' in the "
+    "Editing widget switches it off."
+)
+#: shown when forcing without asking is switched off
+FORCE_OFF_TEXT = (
+    "Stopped forcing: rule-breaking edits ask again before they are forced."
+)
+#: added to the force question when forcing is on, but not for division links
+FORCE_ASKS_FOR_DIVISIONS_TEXT = (
+    "Forcing without asking is on, but not for edits that delete a division link, so "
+    "this one asks. 'Yes, always' also forces those without asking from now on."
+)
+
 
 class TracksViewer:
     """Purposes of the TracksViewer:
@@ -84,6 +107,11 @@ class TracksViewer:
     colormap_updated = Signal()
     center_node = Signal(int)  # emitted when any component wants to center on a node
     node_selection_updated = Signal(bool)
+    #: emitted with the new force state whenever forcing without asking is switched
+    #: on or off, or starts or stops covering division links (see set_force)
+    force_changed = Signal(bool)
+    #: emitted with a ForcedEditReport after every forced edit
+    forced_edit_reported = Signal(object)
 
     @classmethod
     def get_instance(cls, viewer=None):
@@ -153,7 +181,11 @@ class TracksViewer:
         )
         self.selected_track = None
         self.track_id_color = [0, 0, 0, 0]
-        self.force = False
+        # Forcing without asking ("Yes, always"). Only set_force changes it, and it is
+        # never saved: every session starts asking.
+        self._force = False
+        self._force_division_links = False
+        self.last_forced_edit: ForcedEditReport | None = None
         # True while an interaction in the napari canvas (a click or a paint event) is
         # being processed, so that centering requests know where they came from (see
         # viewer_interaction and TracksLayerGroup.center_view)
@@ -166,6 +198,161 @@ class TracksViewer:
         self.viewer.text_overlay.font_size = 8
 
         self.viewer.dims.events.ndisplay.connect(self.update_selection)
+
+    @property
+    def force(self) -> bool:
+        """Whether rule-breaking edits are forced without asking ("Yes, always").
+
+        Setting it calls :meth:`set_force`.
+        """
+
+        return self._force
+
+    @force.setter
+    def force(self, on: bool) -> None:
+        self.set_force(on)
+
+    @property
+    def force_division_links(self) -> bool:
+        """Whether forcing without asking also covers edits that delete a division
+        link. Only ever True while :attr:`force` is."""
+
+        return self._force_division_links
+
+    def set_force(self, on: bool, division_links: bool | None = None) -> None:
+        """Switch forcing rule-breaking edits without asking on or off.
+
+        The one place that changes it: emits :attr:`force_changed` and shows a
+        notification when forcing is switched on or off.
+
+        Args:
+            on: Whether to force without asking.
+            division_links: Whether that also covers edits that delete a division
+                link. None keeps the current choice. Switching forcing off clears it,
+                so switching it on again starts without it.
+        """
+
+        on = bool(on)
+        if division_links is None:
+            division_links = self._force_division_links
+        division_links = bool(division_links) and on
+        if (on, division_links) == (self._force, self._force_division_links):
+            return
+        was_on = self._force
+        self._force = on
+        self._force_division_links = division_links
+        self.force_changed.emit(on)
+        if on and not was_on:
+            show_info(FORCE_ON_TEXT)
+        elif was_on and not on:
+            show_info(FORCE_OFF_TEXT)
+
+    def forces_without_asking(self, deletes_division_link: bool) -> bool:
+        """Whether a forceable conflict is forced without asking the user.
+
+        Args:
+            deletes_division_link: Whether forcing it deletes a division link (pass
+                True when unsure).
+        """
+
+        return self._force and (self._force_division_links or not deletes_division_link)
+
+    def decide_force(
+        self,
+        message: str,
+        confirm: Callable[..., tuple[bool, bool]],
+        deletes_division_link: bool,
+    ) -> bool:
+        """Decide whether to force an edit that funtracks rejected as forceable.
+
+        Forces without asking in force mode (see :meth:`forces_without_asking`), and
+        asks otherwise. "Yes, always" switches force mode on; when the question was
+        about deleting a division link, force mode covers those too from then on.
+
+        Args:
+            message: The explanation for the question.
+            confirm: confirm_force_operation (or a stand-in), called as
+                ``confirm(message=...)`` and returning (force now, always).
+            deletes_division_link: Whether forcing deletes a division link (pass True
+                when unsure).
+
+        Returns:
+            bool: whether to force the edit. Report it with :meth:`report_forced_edit`.
+        """
+
+        if self.forces_without_asking(deletes_division_link):
+            return True
+        if self._force:
+            message = f"{message}\n\n{FORCE_ASKS_FOR_DIVISIONS_TEXT}"
+        force_now, always = confirm(message=message)
+        if always:
+            self.set_force(True, division_links=True if deletes_division_link else None)
+        return bool(force_now)
+
+    def force_edit(
+        self,
+        message: str,
+        confirm: Callable[..., tuple[bool, bool]],
+        deletes_division_link: bool,
+        apply: Callable[[], Action],
+    ) -> Action | None:
+        """Force an edit that funtracks rejected as forceable, if the user wants that
+        (see :meth:`decide_force`), and report what forcing changed.
+
+        Every place that forces an edit goes through here, so that force mode is
+        applied the same way everywhere and no forced edit goes unreported.
+
+        Args:
+            message: The explanation for the question.
+            confirm: confirm_force_operation (or a stand-in).
+            deletes_division_link: Whether forcing deletes a division link (pass True
+                when unsure).
+            apply: Performs the edit with force=True and returns the user action.
+                InvalidActionError it raises is passed on.
+
+        Returns:
+            The forced action, or None if it was not forced.
+        """
+
+        asked = not self.forces_without_asking(deletes_division_link)
+        if not self.decide_force(message, confirm, deletes_division_link):
+            return None
+        action = apply()
+        self.report_forced_edit(action, asked=asked)
+        return action
+
+    def report_forced_edit(self, action: Action, asked: bool) -> ForcedEditReport:
+        """Tell the user what a forced edit changed, with a napari notification and
+        :attr:`forced_edit_reported` (shown in the Editing widget).
+
+        Every forced edit goes through here, asked or not. One that deleted a division
+        link without asking shows a warning rather than an info.
+
+        Args:
+            action: The forced user action, applied already.
+            asked: Whether the user was asked about this edit.
+        """
+
+        try:
+            report = describe_forced_edit(action.tracks, action)
+            warn = bool(report.deleted_division_links)
+        except Exception:  # noqa: BLE001 - the edit is done, it must still be reported
+            report = ForcedEditReport(
+                text=f"Forced a rule-breaking edit. {UNDO_HINT}",
+                deleted_edges=(),
+                deleted_division_links=(),
+            )
+            warn = True  # it may have deleted a division link
+        self.last_forced_edit = report
+        self.forced_edit_reported.emit(report)
+        text = report.text
+        if not asked:
+            text += " Forced without asking: 'Stop forcing' in the Editing widget."
+        if warn and not asked:
+            show_warning(text)
+        else:
+            show_info(text)
+        return report
 
     @property
     def tracks_dims(self) -> TracksDims:
@@ -469,6 +656,13 @@ class TracksViewer:
         self.selected_nodes.clear()
 
         self._disconnect_tracks()
+
+        # A loaded geff loses the defaults of the proofreading columns (qc_*): restore
+        # them before the user adds nodes or links, whether or not a proofreading tab
+        # is open. Cheap: only the column schemas are touched.
+        from napari_track_edit.proofreading.storage import fix_defaults
+
+        fix_defaults(tracks)
 
         self.tracks = tracks
         # Forget outgoing tracks first, because they might have a different value bound
@@ -845,16 +1039,30 @@ class TracksViewer:
                 linear = False
 
         try:
-            UserConnectNodes(self.tracks, nodes, linear=linear, force=self.force)
+            # never force right away, even in force mode: a forced edit is reported
+            UserConnectNodes(self.tracks, nodes, linear=linear)
         except InvalidActionError as e:
-            if e.forceable:
-                # Ask the user if the action should be forced
-                force, always_force = confirm_force_operation(message=str(e))
-                self.force = always_force
-                if force:
-                    UserConnectNodes(self.tracks, nodes, linear=linear, force=True)
-            else:
+            if not e.forceable:
                 show_warning(f"Cannot connect nodes: {e}")
+                return
+            self.force_edit(
+                str(e),
+                confirm_force_operation,
+                self._connect_deletes_division_link(nodes, linear),
+                lambda: UserConnectNodes(self.tracks, nodes, linear=linear, force=True),
+            )
+
+    def _connect_deletes_division_link(self, nodes: list[int], linear: bool) -> bool:
+        """Whether forcing the connection of ``nodes`` deletes a division link, i.e.
+        whether a conflicting edge that UserConnectNodes deletes starts at a cell that
+        divides. True when that cannot be worked out."""
+
+        try:
+            pairs = connection_pairs(self.tracks, nodes)
+            conflicts = find_conflicts(self.tracks, pairs, linear=linear)
+            return any(len(self.tracks.successors(u)) >= 2 for u, _ in conflicts)
+        except Exception:  # noqa: BLE001 - unsure: treat it as a division link
+            return True
 
     def connect_nodes_with_divisions(self, event=None):
         """Connect the selected nodes, keeping existing outgoing edges as divisions."""

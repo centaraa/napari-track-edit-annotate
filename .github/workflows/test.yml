@@ -15,9 +15,12 @@ jobs:
   test:
     name: ${{ matrix.platform }} py${{ matrix.python-version }} ${{ matrix.resolution }}
     runs-on: ${{ matrix.platform }}
-    # Healthy runs finish in 5-12 minutes; without this a hang (e.g. a wgpu/tree-widget
-    # deadlock) burns the full 360-minute default before GitHub cancels it.
-    timeout-minutes: 30
+    # Healthy runs finish in 10-17 minutes on Linux and Windows, but the proofreading
+    # GUI journeys make the macOS test step take about 29 minutes (all passing), so
+    # 30 cut the job off during its post steps. Without a limit a hang (e.g. a
+    # wgpu/tree-widget deadlock) burns the full 360-minute default; pytest's
+    # --timeout below still names a single hung test after 120 s.
+    timeout-minutes: 45
     env:
       # disable resyncing on uv run
       UV_NO_SYNC: "1"
@@ -94,12 +97,25 @@ jobs:
         run: Set-DisplayResolution -Width 1920 -Height 1080 -Force
         shell: powershell
 
+      # A current Mesa (llvmpipe) as the system OpenGL, as napari's own CI does. The
+      # Mesa 10.2 (2014, OpenGL 3.0) of pyvista/gl-ci-helpers crashed the process
+      # with an access violation in glFlush as soon as a shown napari viewer drew a
+      # Labels layer, which tests that show the full app do.
       - name: Install Windows OpenGL
         if: runner.os == 'Windows'
+        uses: pyvista/setup-headless-display-action@10e6efb97af3cd1523828f0e22c39f0e4567f3e4 # v5.2.0
+        with:
+          pyvista: false
+          install-mesa3d-offscreen: false
+          mesa3d-release: "26.3.2"
+
+      # Mesa's software rasterizer, not its D3D12 driver over the runner's WARP
+      # adapter: the setup the tests were checked with.
+      - name: Use Mesa llvmpipe on Windows
+        if: runner.os == 'Windows'
         run: |
-          git clone --depth 1 https://github.com/pyvista/gl-ci-helpers.git
-          powershell gl-ci-helpers/appveyor/install_opengl.ps1
-          if (Test-Path -Path "C:\Windows\system32\opengl32.dll" -PathType Leaf) {Exit 0} else {Exit 1}
+          if (-not (Test-Path -Path "C:\Windows\system32\opengl32.dll" -PathType Leaf)) {Exit 1}
+          "GALLIUM_DRIVER=llvmpipe" >> $env:GITHUB_ENV
         shell: powershell
 
       - name: Test

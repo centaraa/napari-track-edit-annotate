@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import contextlib
 import warnings
-from typing import TYPE_CHECKING
+from dataclasses import dataclass
+from functools import partial
+from typing import TYPE_CHECKING, Any
 
 import napari
 import numpy as np
@@ -9,7 +12,8 @@ from funtracks.exceptions import InvalidActionError
 from funtracks.user_actions import UserUpdateSegmentation
 from napari.layers import Labels
 from napari.utils.colormaps import colormap as _cmap_mod
-from napari.utils.notifications import show_info
+from napari.utils.notifications import show_info, show_warning
+from qtpy.QtWidgets import QPushButton
 from tracksdata.nodes import Mask
 
 from napari_track_edit.data_views.keybindings_config import (
@@ -22,11 +26,18 @@ from napari_track_edit.data_views.views.layers.click_utils import (
     get_click_value,
 )
 from napari_track_edit.data_views.views.layers.contour_labels import ContourLabels
+from napari_track_edit.data_views.views_coordinator.force_report import (
+    ADDING_A_CELL_DELETES_DIVISION_LINKS,
+)
 from napari_track_edit.data_views.views_coordinator.user_dialogs import (
     confirm_force_operation,
+    explain_add_node_conflict,
+    history_state,
+    run_after_mouse_event,
 )
 
 if TYPE_CHECKING:
+    from funtracks.data_model import Tracks
     from napari.utils.events import Event
 
     from napari_track_edit.data_views.views_coordinator.tracks_viewer import (
@@ -54,6 +65,16 @@ def _safe_selection_as_minimum_dtype(self, dtype):
 _cmap_mod.DirectLabelColormap._selection_as_minimum_dtype = (
     _safe_selection_as_minimum_dtype
 )
+
+
+_STALE_PAINT = (
+    "The segmentation changed before the paint could be forced, so it was not "
+    "applied. Paint again to retry."
+)
+
+
+class _StalePaintError(Exception):
+    """A rejected paint that no longer applies, see _RejectedPaint.still_applies."""
 
 
 def _as_int32(seg):
@@ -221,6 +242,24 @@ def _new_label(layer: TrackLabels, new_track_id=True):
         layer.colormap = layer.node_colormap.to_direct_colormap()
 
 
+@dataclass
+class _RejectedPaint:
+    """A paint that funtracks rejected as forceable, kept to apply it with force=True
+    if the user asks for it once the stroke is over (see TrackLabels._on_paint)."""
+
+    tracks: Tracks
+    history_state: tuple[int, int]
+    updated_pixels: list[Any]
+    target_value: int
+    track_id: int | None
+    message: str
+
+    def still_applies(self, tracks: Tracks | None) -> bool:
+        """Whether the segmentation is still the one the paint was made on."""
+
+        return tracks is self.tracks and history_state(tracks) == self.history_state
+
+
 class TrackLabels(ContourLabels):
     """Extended labels layer that holds the track information and emits
     and responds to dynamics visualization signals"""
@@ -301,6 +340,39 @@ class TrackLabels(ContourLabels):
         self.events.selected_label.disconnect(self._ensure_valid_label)
         _new_label(self, new_track_id=True)
         self.events.selected_label.connect(self._ensure_valid_label)
+
+    def own_new_label_button(self) -> None:
+        """Make the "new" button in napari's layer controls start a new track, like [M].
+
+        napari connects that button straight to its own new_label function, which key
+        bindings cannot override. On the lazy segmentation of a TrackLabels layer it
+        only shows "Calculating empty label on non-numpy array is not supported" and
+        keeps the selected label. On a numpy array it selects max + 1 without a track
+        id, which _ensure_valid_label turns back into the current track's cell in this
+        frame. Either way the next stroke paints onto an existing cell.
+
+        Call this after the layer was added to the viewer, so its controls exist. Does
+        nothing without a Qt viewer (e.g. a bare ViewerModel).
+        """
+
+        window = getattr(self.viewer, "window", None)
+        qt_viewer = getattr(window, "_qt_viewer", None)
+        widgets = getattr(getattr(qt_viewer, "controls", None), "widgets", {})
+        controls = widgets.get(self)
+        button = (
+            controls.findChild(QPushButton, "newLabelButton")
+            if controls is not None
+            else None
+        )
+        if button is None:
+            return
+        with contextlib.suppress(TypeError, RuntimeError):  # nothing connected
+            button.clicked.disconnect()
+        button.clicked.connect(self._on_new_label_button)
+        button.setToolTip("Start a new track with an unused label [M]")
+
+    def _on_new_label_button(self, *_args) -> None:
+        self.tracks_viewer.request_new_track()
 
     def process_click(
         self,
@@ -451,35 +523,135 @@ class TrackLabels(ContourLabels):
 
             with self.events.selected_label.blocker():
                 try:
+                    # Never force right away, even in force mode: a forced edit is
+                    # reported (see TracksViewer.force_edit).
                     UserUpdateSegmentation(
                         tracks=self.tracks_viewer.tracks,
                         new_value=target_value,
                         updated_pixels=updated_pixels,
                         current_track_id=self.tracks_viewer.selected_track,
-                        force=self.tracks_viewer.force,
                     )  # paint with the updated self.selected_label, not with the value from the
                     # event, to ensure it is a valid label.
                 except InvalidActionError as e:
-                    if e.forceable:
-                        # If the action is invalid, ask the user if they want to force it anyway
-                        force, always_force = confirm_force_operation(message=str(e))
-                        self.tracks_viewer.force = always_force
-                        super().undo()
-                        if not force:
-                            self._refresh()  # to trigger refresh on orthoviews, if present
-                        else:
-                            # try again with force enabled
-                            UserUpdateSegmentation(
-                                tracks=self.tracks_viewer.tracks,
-                                new_value=target_value,
-                                updated_pixels=updated_pixels,
-                                current_track_id=self.tracks_viewer.selected_track,
-                                force=True,
-                            )
-                    else:
+                    if e.forceable and self.tracks_viewer.forces_without_asking(
+                        ADDING_A_CELL_DELETES_DIVISION_LINKS
+                    ):
+                        # No question, so it is safe inside the drag: force the stroke
+                        # that is still in the layer, as one undoable action.
+                        if not self._force_paint(
+                            self.tracks_viewer.tracks,
+                            target_value,
+                            updated_pixels,
+                            self.tracks_viewer.selected_track,
+                            message=str(e),
+                        ):
+                            super().undo()  # not forced after all: drop the stroke
+                            self._refresh()
+                        return
+                    # funtracks checks before it changes anything, so the tracks are
+                    # untouched: drop the stroke from the layer (no history entry is
+                    # left behind) and show the segmentation as it is.
+                    super().undo()
+                    self._refresh()  # to trigger refresh on orthoviews, if present
+                    if not e.forceable:
                         warnings.warn(str(e), stacklevel=2)
-                        super().undo()
-                        self._refresh()
+                        return
+                    # The paint event comes from inside napari's drag generator, which
+                    # is still running: never open the dialog from here, see
+                    # run_after_mouse_event.
+                    tracks = self.tracks_viewer.tracks
+                    time = (
+                        updated_pixels[0][1]
+                        if len(updated_pixels[0]) == 3
+                        else int(updated_pixels[0][0][0][0])
+                    )
+                    rejected = _RejectedPaint(
+                        tracks=tracks,
+                        history_state=history_state(tracks),
+                        updated_pixels=updated_pixels,
+                        target_value=target_value,
+                        track_id=self.tracks_viewer.selected_track,
+                        message=explain_add_node_conflict(
+                            tracks,
+                            e,
+                            time=time,
+                            track_id=self.tracks_viewer.selected_track,
+                            node=target_value,
+                        ),
+                    )
+                    run_after_mouse_event(partial(self._ask_force_paint, rejected))
+
+    def _ask_force_paint(self, rejected: _RejectedPaint) -> None:
+        """Ask whether to force a paint that was rejected, and apply it if so.
+
+        Runs after the stroke is over (see _on_paint). The stroke was reverted already,
+        so declining leaves the tracks as they are. Forcing applies the stored paint
+        as one action, so a single undo reverts it.
+        """
+
+        if not rejected.still_applies(self.tracks_viewer.tracks):
+            show_warning(_STALE_PAINT)
+            return
+
+        with (
+            self.tracks_viewer.viewer_interaction(),
+            self.events.selected_label.blocker(),
+        ):
+            self._force_paint(
+                rejected.tracks,
+                rejected.target_value,
+                rejected.updated_pixels,
+                rejected.track_id,
+                message=rejected.message,
+                # the dialog is modal, but timers may still have edited the tracks
+                still_applies=lambda: rejected.still_applies(self.tracks_viewer.tracks),
+            )
+
+    def _force_paint(
+        self,
+        tracks: Tracks,
+        target_value: int,
+        updated_pixels: list,
+        track_id: int | None,
+        message: str,
+        still_applies=None,
+    ) -> bool:
+        """Force a paint that funtracks rejected, if the user wants that (see
+        TracksViewer.force_edit, which also reports it), as one undoable action.
+
+        Args:
+            still_applies: Checked after the question, if one is asked: returns
+                whether the stored paint still applies to the tracks.
+
+        Returns:
+            bool: whether the paint was forced.
+        """
+
+        def apply():
+            if still_applies is not None and not still_applies():
+                raise _StalePaintError(_STALE_PAINT)
+            return UserUpdateSegmentation(
+                tracks=tracks,
+                new_value=target_value,
+                updated_pixels=updated_pixels,
+                current_track_id=track_id,
+                force=True,
+            )
+
+        try:
+            action = self.tracks_viewer.force_edit(
+                message,
+                confirm_force_operation,
+                ADDING_A_CELL_DELETES_DIVISION_LINKS,
+                apply,
+            )
+        except _StalePaintError as e:
+            show_warning(str(e))
+            return False
+        except InvalidActionError as e:
+            show_warning(f"Could not force the paint: {e}")
+            return False
+        return action is not None
 
     def _refresh(self):
         """Refresh the data in the labels layer"""

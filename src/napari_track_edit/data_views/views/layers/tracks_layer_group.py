@@ -110,6 +110,8 @@ class TracksLayerGroup:
             self.viewer.add_layer(self.points_layer)
         if self.seg_layer is not None:
             self.viewer.add_layer(self.seg_layer)
+            # napari's "new" button would hand out a label without a track id
+            self.seg_layer.own_new_label_button()
         if self.membrane_layer is not None:
             self.viewer.add_layer(self.membrane_layer)
 

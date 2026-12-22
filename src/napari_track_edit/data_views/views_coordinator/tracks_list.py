@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import logging
 from collections.abc import Callable
 from functools import partial
@@ -55,6 +56,50 @@ from napari_track_edit.membrane.io import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _record_geff_axes_scale(tracks: Tracks, source_path: Path | None) -> None:
+    """Remember whether funtracks put the positions of tracks loaded from a geff in
+    world units on import although the tracks have no scale (the geff's axes declare
+    one), so that proofreading does not scale them again."""
+    from napari_track_edit.proofreading.snapshot import record_geff_axes_scale
+
+    with contextlib.suppress(Exception):  # never let this break a load
+        record_geff_axes_scale(tracks, source_path)
+
+
+def _load_frame_window(tracks: Tracks, source_path: Path | None) -> None:
+    """Attach the frames to proofread kept in the geff the tracks were loaded from
+    (see proofreading.geff_meta; none: the whole movie), and remember that geff."""
+    from napari_track_edit.proofreading.geff_meta import (
+        read_frame_window,
+        set_frame_window,
+        set_geff_path,
+    )
+
+    if source_path is not None and Path(source_path).is_dir():
+        set_frame_window(tracks, read_frame_window(source_path))
+        set_geff_path(tracks, source_path)
+
+
+def _save_frame_window(tracks: Tracks, geff_path: Path) -> None:
+    """Write the frames to proofread of the tracks into the geff just written (the
+    geff metadata is rewritten on every save, so this runs after each one)."""
+    from napari_track_edit.proofreading.geff_meta import (
+        get_frame_window,
+        set_geff_path,
+        write_frame_window,
+    )
+
+    set_geff_path(tracks, geff_path)
+    try:
+        write_frame_window(geff_path, get_frame_window(tracks))
+    except Exception as e:  # noqa: BLE001 - the tracks are saved; say what is not
+        warn(
+            f"The tracks were saved, but not their frames to proofread: {e}",
+            stacklevel=2,
+        )
+
 
 GEFF_SUFFIX = ".geff"
 
@@ -404,6 +449,13 @@ class TracksList(QGroupBox):
             self, tracks=tracks, name=name, node_colormap=node_colormap
         )
         if isinstance(result, Tracks):
+            from napari_track_edit.proofreading.geff_meta import (
+                get_frame_window,
+                set_frame_window,
+            )
+
+            # the same movie in a database: keep its frames to proofread
+            set_frame_window(result, get_frame_window(tracks))
             self._replace_tracks(item, result)
 
     def _replace_tracks(self, item: QListWidgetItem, tracks: Tracks) -> None:
@@ -457,6 +509,7 @@ class TracksList(QGroupBox):
         membrane = get_membrane(tracks)
         if membrane is not None:
             save_membrane_labels(saved_path, membrane)
+        _save_frame_window(tracks, saved_path)
         self.tracks_saved.emit(tracks, saved_path)
 
     def remove_tracks(self, item: QListWidgetItem):
@@ -529,6 +582,8 @@ class TracksList(QGroupBox):
         if result is None:
             return
         tracks, name, source_path = result
+        _record_geff_axes_scale(tracks, source_path)
+        _load_frame_window(tracks, source_path)
         # Report the object the list actually holds, so that tracks_loaded and
         # tracks_saved name the same object for the same tracks.
         tracks = self.add_tracks(tracks, name, select=False)
@@ -560,6 +615,8 @@ class TracksList(QGroupBox):
                 self, "Error", f"Failed to load example {sample_name}: {e}"
             )
             return
+        _record_geff_axes_scale(tracks, geff_dir)
+        _load_frame_window(tracks, geff_dir)
         self.add_tracks(tracks, sample_name, select=True)
         self.tracks_loaded.emit(tracks, geff_dir)
 

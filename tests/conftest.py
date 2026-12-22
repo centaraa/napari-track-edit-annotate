@@ -1,3 +1,6 @@
+import tempfile
+from pathlib import Path
+
 import numpy as np
 import pytest
 import tracksdata as td
@@ -7,6 +10,14 @@ from tracksdata.nodes._mask import Mask
 
 from napari_track_edit._nte_app import NTEApp
 from napari_track_edit.data_views.views_coordinator.tracks_viewer import TracksViewer
+from napari_track_edit.proofreading import user_defaults as _user_defaults
+
+#: Where the proofreading defaults go outside the per-test redirect (user_config_dir
+#: below): a throwaway folder, never the real user config. Needed because a
+#: session closed in the teardown of a fixture that runs after the redirect is undone
+#: (e.g. _close_sessions in test_proofreading_widget.py) saves its pending change.
+_FALLBACK_CONFIG = Path(tempfile.mkdtemp(prefix="nte_test_config_"))
+_user_defaults.config_dir = lambda: _FALLBACK_CONFIG
 
 
 @pytest.fixture
@@ -62,6 +73,18 @@ def reset_tracks_viewer():
         if hasattr(instance, "viewer") and instance.viewer is not None:
             instance.viewer.keymap.clear()
         del TracksViewer._instance
+
+
+@pytest.fixture(autouse=True)
+def user_config_dir(tmp_path_factory, monkeypatch):
+    """Redirect the user config dir (proofreading defaults, see
+    proofreading.user_defaults) to a fresh folder per test, so that no test reads
+    or writes the real user config and no test sees another's saved settings."""
+    from napari_track_edit.proofreading import user_defaults
+
+    folder = tmp_path_factory.mktemp("user_config")
+    monkeypatch.setattr(user_defaults, "config_dir", lambda: folder)
+    return folder
 
 
 @pytest.fixture(autouse=True)

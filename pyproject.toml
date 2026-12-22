@@ -49,6 +49,12 @@ dependencies =[
     "napari-orthogonal-views>=0.5.0",
     "lxml_html_clean>=0.4,<1",
     "zarr>=2.18.7,<4",
+    # Used directly by the proofreading tools (k-d trees, connected components, the
+    # original-vs-corrected tables). Floors follow what funtracks (pandas) and napari
+    # (scipy) already require; pyarrow 16 is the first release built against numpy 2.
+    "pandas>=2.3.3,<4",
+    "pyarrow>=16",
+    "scipy>=1.14",
     # Not used directly (it arrives via tracksdata), pinned to keep it co-installable
     # with pygfx's uharfbuzz. Both are Cython 3.3.0 limited-API builds that share the
     # runtime module _cython_3_3_0limitednofinalize, but at different Py_LIMITED_API
