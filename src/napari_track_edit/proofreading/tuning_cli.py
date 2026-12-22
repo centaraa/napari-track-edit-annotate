@@ -67,6 +67,7 @@ from napari_track_edit.proofreading.compare_cli import (
     add_frame_arguments,
     describe_frames,
     frame_window,
+    utf8_output,
 )
 from napari_track_edit.proofreading.score_info import DEFAULT_DIAMETER
 from napari_track_edit.proofreading.tuning import (
@@ -468,6 +469,7 @@ def _suggest(args, parser) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     """Run a command (argv without the program name); returns the exit code."""
+    utf8_output()
     parser = _parser()
     args = parser.parse_args(argv)
     try:

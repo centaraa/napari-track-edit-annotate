@@ -26,7 +26,10 @@ the corrected geff's metadata (see proofreading.geff_meta), else the whole movie
 from __future__ import annotations
 
 import argparse
+import contextlib
+import io
 import json
+import sys
 import time
 import warnings
 from pathlib import Path
@@ -42,9 +45,29 @@ from napari_track_edit.proofreading.score_info import DEFAULT_DIAMETER
 from napari_track_edit.proofreading.snapshot import geff_axes_scale
 
 
+def utf8_output() -> None:
+    """Write stdout and stderr as UTF-8 (unencodable characters replaced).
+
+    The output holds non-ASCII text (µm, the en dash of "frames 3–7"). When it is
+    piped or redirected on Windows, Python writes it in the locale's code page
+    (e.g. cp1252), which a reader expecting UTF-8 cannot decode; a code page
+    without those characters would even fail to print them. Streams that are
+    UTF-8 already (a Windows console, PYTHONUTF8=1, most Linux and macOS
+    setups) are left alone.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        encoding = getattr(stream, "encoding", None) or ""
+        if encoding.lower().replace("-", "").replace("_", "") == "utf8":
+            continue
+        with contextlib.suppress(AttributeError, ValueError, io.UnsupportedOperation):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the comparison (argv without the program name); returns the exit code."""
     from funtracks.import_export import import_from_geff
+
+    utf8_output()
 
     parser = argparse.ArgumentParser(
         prog="python -m napari_track_edit.proofreading.compare_cli",

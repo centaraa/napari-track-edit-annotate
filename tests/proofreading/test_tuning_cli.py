@@ -3,6 +3,7 @@ to tmp_path, a library made from them."""
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -19,6 +20,14 @@ from napari_track_edit.proofreading.tuning import load_library
 from napari_track_edit.proofreading.tuning_cli import main
 
 N_FRAMES = 6
+
+
+def _legacy_encoding_env() -> dict[str, str]:
+    """The environment of a Windows runner, whose pipes use the code page cp1252
+    (not UTF-8), on every platform: the CLI's own output encoding is then tested."""
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONUTF8"}
+    env["PYTHONIOENCODING"] = "cp1252"
+    return env
 
 
 def _tracks() -> Tracks:
@@ -188,13 +197,14 @@ def test_python_dash_m(library):
             str(library),
         ],
         capture_output=True,
-        text=True,
-        encoding="utf-8",
+        env=_legacy_encoding_env(),
         timeout=300,
         check=False,
     )
-    assert run.returncode == 0, run.stderr
-    assert "2 movie(s)" in run.stdout
+    assert run.returncode == 0, run.stderr.decode("utf-8", errors="replace")
+    # strict: the CLI must write UTF-8 whatever the locale (see utf8_output)
+    stdout = run.stdout.decode("utf-8")
+    assert "2 movie(s)" in stdout
 
 
 def test_suggest_reads_the_saved_settings(library, tmp_path, capsys):

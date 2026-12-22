@@ -4,6 +4,7 @@ two small geffs written to tmp_path."""
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -19,6 +20,14 @@ from napari_track_edit.proofreading.compare import ADDED
 from napari_track_edit.proofreading.compare_cli import main
 
 N_FRAMES = 4
+
+
+def _legacy_encoding_env() -> dict[str, str]:
+    """The environment of a Windows runner, whose pipes use the code page cp1252
+    (not UTF-8), on every platform: the CLI's own output encoding is then tested."""
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONUTF8"}
+    env["PYTHONIOENCODING"] = "cp1252"
+    return env
 
 
 def _tracks(first_ids=(1, 11)) -> Tracks:
@@ -138,13 +147,14 @@ def test_python_dash_m(tmp_path):
             "--no-features",
         ],
         capture_output=True,
-        text=True,
-        encoding="utf-8",
+        env=_legacy_encoding_env(),
         timeout=300,
         check=False,
     )
-    assert run.returncode == 0, run.stderr
-    assert _summary(run.stdout)["links_kept"] == 2 * (N_FRAMES - 1)
+    assert run.returncode == 0, run.stderr.decode("utf-8", errors="replace")
+    # strict: the CLI must write UTF-8 whatever the locale (see utf8_output)
+    stdout = run.stdout.decode("utf-8")
+    assert _summary(stdout)["links_kept"] == 2 * (N_FRAMES - 1)
     assert (tmp_path / "t_links.csv").exists()
 
 
