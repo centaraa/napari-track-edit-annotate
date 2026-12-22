@@ -30,7 +30,7 @@ from qtpy.QtWidgets import (
     QWidget,
 )
 
-from napari_track_edit.data_views.colormap import TrackColormap
+from napari_track_edit.data_views.colormap import NodeColormap
 from napari_track_edit.data_views.keybindings_config import (
     TRACKS_VIEWER_KEY_ACTIONS,
     resolve_key_action,
@@ -115,14 +115,14 @@ class TrackTableModel(QAbstractTableModel):
     def set_table(
         self,
         table: dict[str, np.ndarray],
-        colormap: TrackColormap,
+        node_colormap: NodeColormap,
         manual_cols: dict[str, dict[str, str]] | None = None,
     ) -> None:
         """Replace the table contents and precompute per-row colors.
 
         Args:
             table (dict[str, np.ndarray]): one numpy array per column.
-            colormap (TrackColormap): colormap mapping node ids to colors.
+            node_colormap (NodeColormap): colormap mapping node ids to colors.
             manual_cols (dict[str, dict[str, str]] | None): manual annotation
                 columns, keyed by displayed column name, each holding the
                 feature ``key`` and its ``value_type`` ('bool', 'int' or 'str').
@@ -138,11 +138,11 @@ class TrackTableModel(QAbstractTableModel):
         self._bg = []
         self._fg = []
         ids = table.get("ID")
-        if ids is not None and len(ids) > 0 and colormap is not None:
+        if ids is not None and len(ids) > 0 and node_colormap is not None:
             # Single vectorized get_colors call over all row node ids:
             # per-node lookups have a large fixed overhead, so mapping
             # row-by-row is O(rows) slow. Map once, then build per-row QColors.
-            mapped = colormap.get_colors(np.asarray(ids))
+            mapped = node_colormap.get_colors(np.asarray(ids))
             for rgba in mapped:
                 if rgba[3] == 0:
                     rgba = [0, 0, 0, 0]
@@ -897,12 +897,12 @@ class ColoredTableWidget(QWidget):
         self._id_to_row = self._build_id_to_row(table)
 
         # Hand the columns to the lazy model (no per-cell widgets are created).
-        # tracks_viewer.colormap is kept in sync (set_tracks) by TracksViewer
+        # tracks_viewer.node_colormap is kept in sync (set_tracks) by TracksViewer
         # itself on every tracks update/refresh.
         self._syncing = True
         try:
             self._model.set_table(
-                table, self.tracks_viewer.colormap, self._manual_annotation_cols
+                table, self.tracks_viewer.node_colormap, self._manual_annotation_cols
             )
         finally:
             self._syncing = False
