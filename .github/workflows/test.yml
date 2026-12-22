@@ -15,9 +15,12 @@ jobs:
   test:
     name: ${{ matrix.platform }} py${{ matrix.python-version }} ${{ matrix.resolution }}
     runs-on: ${{ matrix.platform }}
-    # Healthy runs finish in 5-12 minutes; without this a hang (e.g. a wgpu/tree-widget
-    # deadlock) burns the full 360-minute default before GitHub cancels it.
-    timeout-minutes: 30
+    # Healthy runs finish in 10-17 minutes on Linux and Windows, but the proofreading
+    # GUI journeys make the macOS test step take about 29 minutes (all passing), so
+    # 30 cut the job off during its post steps. Without a limit a hang (e.g. a
+    # wgpu/tree-widget deadlock) burns the full 360-minute default; pytest's
+    # --timeout below still names a single hung test after 120 s.
+    timeout-minutes: 45
     env:
       # disable resyncing on uv run
       UV_NO_SYNC: "1"
