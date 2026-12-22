@@ -68,6 +68,17 @@ def _setup(viewer, tracks, numpy_seg: bool):
     return tracks_viewer, seg_layer
 
 
+def _new_label_button(viewer, seg_layer) -> QPushButton:
+    """napari's "new" button in the layer's controls. Older napari versions (e.g.
+    0.7, the lowest supported) have none, and TrackLabels.own_new_label_button then
+    does nothing: skip, since clicking a missing widget kills the Qt process."""
+    controls = viewer.window._qt_viewer.controls.widgets[seg_layer]
+    button = controls.findChild(QPushButton, "newLabelButton")
+    if button is None:
+        pytest.skip("this napari version has no 'new' label button")
+    return button
+
+
 def _assert_new_track(tracks_viewer, seg_layer, next_node_id):
     assert seg_layer.selected_label == next_node_id
     assert tracks_viewer.selected_track not in tracks_viewer.tracks.track_id_to_node
@@ -111,9 +122,7 @@ def test_new_label_button_starts_a_new_track(
     seg_layer.mode = "paint"
     next_node_id = tracks_viewer.tracks.get_next_node_id()
 
-    controls = viewer.window._qt_viewer.controls.widgets[seg_layer]
-    button = controls.findChild(QPushButton, "newLabelButton")
-    qtbot.mouseClick(button, Qt.LeftButton)
+    qtbot.mouseClick(_new_label_button(viewer, seg_layer), Qt.LeftButton)
 
     assert napari_new_label_calls == []
     _assert_new_track(tracks_viewer, seg_layer, next_node_id)
@@ -131,8 +140,7 @@ def test_painting_after_new_label_button_adds_a_cell(
     next_node_id = tracks_viewer.tracks.get_next_node_id()
     area_of_3 = int((np.asarray(seg_layer.data[2]) == 3).sum())
 
-    controls = viewer.window._qt_viewer.controls.widgets[seg_layer]
-    qtbot.mouseClick(controls.findChild(QPushButton, "newLabelButton"), Qt.LeftButton)
+    qtbot.mouseClick(_new_label_button(viewer, seg_layer), Qt.LeftButton)
     seg_layer.brush_size = 3
     seg_layer.paint((2, 60, 50, 20), seg_layer.selected_label)  # outside every cell
 
