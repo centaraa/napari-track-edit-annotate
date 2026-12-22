@@ -109,6 +109,11 @@ def click_point(app: App, node: int, shift: bool = False) -> None:
     step = list(viewer.dims.current_step)
     step[0] = int(tracks.get_time(node))
     viewer.dims.current_step = step
+    # wait until the points of that frame are shown: a click before the slice is
+    # updated hits the previous frame's point at the same place (nodes 4 and 5 of
+    # `tiny` are), which napari 0.7 on CI did
+    index = layer.node_index_dict[node]
+    app.qtbot.waitUntil(lambda: layer.get_value(layer.data[index]) == index)
     app.qtbot.wait(5)
     y, x = (float(v) for v in tracks.get_positions([node])[0][-2:])
     canvas = viewer.window._qt_viewer.canvas
